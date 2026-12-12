@@ -751,6 +751,7 @@ function buildRoleHandoffMessage(
       `【Team-Hub 交接 · ${label} (${member.role})】`,
       cleanNote,
       `（worktree_path: ${worktreePath} · 请调用 team_status 对齐最新账本后继续推进。）${interactiveHint}`,
+      '（通信提示：本消息由 Team-Hub 系统单向派发，from=team_hub 不是可回复的 Orca 邮箱，严禁调用 orca orchestration reply/send 回复 team_hub；所有进度同步与跨角色通信请一律使用 team-hub MCP 工具。）',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -3676,7 +3677,7 @@ export default async function activate(orca) {
             `【业主明确拍板回复 · 针对 ${decisionId}】`,
             `原问题：${existing.question}`,
             `业主决定：${finalReply}`,
-            '请按业主决定立即推进下一步工作。',
+            '请按业主决定立即推进下一步工作。（注：本消息为 Team-Hub 单向投递，无需也严禁使用 orca orchestration reply 回复 team_hub，直接通过 team-hub MCP 推进即可。）',
           ].join('\n'),
           type: 'handoff',
         });

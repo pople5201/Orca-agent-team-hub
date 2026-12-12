@@ -396,6 +396,17 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
             )
             .get(ev.task_id, ev.created_at);
           if (newerLeadAct) obsolete = true;
+        } else if (t) {
+          // If this worker already submitted or cross-reviewed this task AFTER the notification was queued, it's superseded!
+          const newerWorkerAct = db
+            .prepare(
+              `SELECT id FROM events
+               WHERE actor_role = ? AND task_id = ? AND created_at > ?
+                 AND event_type IN ('TASK_SUBMITTED','TASK_CROSS_REVIEWED')
+               LIMIT 1`
+            )
+            .get(targetRole, ev.task_id, ev.created_at);
+          if (newerWorkerAct) obsolete = true;
         }
       } else if (ev?.epic_id) {
         const ep = epicStatusMap.get(ev.epic_id);

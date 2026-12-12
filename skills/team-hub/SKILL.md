@@ -120,7 +120,8 @@ description: Team-Hub 多模型三层团队协作规约（总负责人 Lead / �
 ## 五、单主会话复用与治理层开窗硬锁铁律
 
 1. **一岗一主会话、长期复用、并发排队合并**：
-   - 每个角色仅绑定唯一一条 `orca_chat_session_id`，所有派单、送审、跨审、返工、提醒一律通过 `orca orchestration send --from team_hub --to orca_session_id:<id>` 投递到原主会话。
+   - 每个角色仅绑定唯一一条 `orca_chat_session_id`，所有派单、送审、跨审、返工、提醒一律通过 `orca orchestration send --from team_hub --to orca_session_id:<id>` 单向投递到原主会话。
+   - **严禁调用 `orca orchestration reply/send` 回复 `team_hub`**：`team_hub` 是系统单向派发标识，不是可回复的 Orca 邮箱；所有认领、心跳、提交、验收与通知下游请一律通过 `team-hub` MCP 工具完成。
    - 目标角色主会话正在 `working` 时，新到达事件自动写入 SQLite `pending_deliveries` 队列按角色合并去重，待 `done` 后打包一次性投递，绝不另开第二条会话引发同 worktree Git 冲突。
 2. **两级新开对话权限硬锁**：
    - **`lead`（总负责人）& `pm`（总控）**：代码级永久禁止后台 worker、MCP 工具及任何 Agent 自动执行 `agent launch`；未绑定或不可达时保留队列并弹窗提醒人工手动打开并点击「绑定主会话」。

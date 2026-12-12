@@ -3483,6 +3483,44 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
     assert.equal(pruned.pruned_ids.length, 1);
     assert.equal(pruned.kept_rows.length, 1);
     assert.equal(pruned.kept_rows[0].dedup_key, `task:${t2.id}:submitted`);
+
+    // Stale worker notify:<evId> queued BEFORE the worker submitted t2 must be pruned automatically,
+    // while a cross-review notify for another worker (codex_be) who hasn't reviewed t2 must be kept!
+    const preSubmitEvId = runImmediateTransaction(dbEntry.db, (tx) => {
+      const ins = tx
+        .prepare(
+          `INSERT INTO events (epic_id, task_id, actor_role, actor_source, event_type, payload_json, created_at)
+           VALUES (?, ?, 'lead', 'mcp', 'ROLE_NOTIFY_REQUESTED', '{}', ?)`
+        )
+        .run(epic.id, t2.id, '2020-01-01T00:00:00.000Z');
+      const evId = Number(ins.lastInsertRowid);
+      enqueuePendingDelivery(tx, {
+        targetRole: 'claude_ui',
+        triggerEventId: evId,
+        dedupKey: `notify:${evId}`,
+        subject: '来自 lead 的唤醒通知',
+        body: 'Please claim and finish t2',
+      });
+      enqueuePendingDelivery(tx, {
+        targetRole: 'codex_be',
+        triggerEventId: evId,
+        dedupKey: `notify:${evId}`,
+        subject: '请跨审 t2',
+        body: 'Please cross-review t2',
+      });
+      return evId;
+    });
+    const prunedWorker = runImmediateTransaction(dbEntry.db, (tx) =>
+      pruneObsoleteQueuedDeliveries(tx, 'claude_ui')
+    );
+    assert.equal(prunedWorker.pruned_ids.length, 1);
+    assert.equal(prunedWorker.kept_rows.length, 0);
+    const keptReviewer = runImmediateTransaction(dbEntry.db, (tx) =>
+      pruneObsoleteQueuedDeliveries(tx, 'codex_be')
+    );
+    assert.equal(keptReviewer.pruned_ids.length, 0);
+    assert.equal(keptReviewer.kept_rows.length, 1);
+    assert.equal(keptReviewer.kept_rows[0].dedup_key, `notify:${preSubmitEvId}`);
     assert.ok(loc.projectId);
 
     // Verify compactBoardForPanelIpc shrinks multi-MiB boards far below Orca's 1 MiB IPC cap
