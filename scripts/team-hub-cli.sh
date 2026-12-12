@@ -19,6 +19,15 @@ SCRIPT_DIR="$(resolve_script_dir)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 BOARD_URL="${TEAM_HUB_BOARD_URL:-http://127.0.0.1:3888}"
 
+open_orca_plugin() {
+  if command -v orca >/dev/null 2>&1; then
+    orca plugin open pople5201.team-hub >/dev/null 2>&1 \
+      || orca plugin open local.team-hub >/dev/null 2>&1 \
+      || orca plugin open localdev.team-hub >/dev/null 2>&1 \
+      || true
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Team-Hub 快捷命令
@@ -44,9 +53,7 @@ case "$cmd" in
     ;;
 
   board)
-    if command -v orca >/dev/null 2>&1; then
-      orca plugin open localdev.team-hub >/dev/null 2>&1 || true
-    fi
+    open_orca_plugin
     if ! curl -fsS "${BOARD_URL}/api/health" >/dev/null 2>&1; then
       echo "[team-hub] 启动本地 Web 看板后台进程 (${BOARD_URL})..."
       nohup node --no-warnings "${PROJECT_DIR}/src/daemon/web-server.js" >/tmp/team-hub-daemon.log 2>&1 &
@@ -66,9 +73,7 @@ case "$cmd" in
     else
       echo "[team-hub] 未检测到 agy CLI"
     fi
-    if command -v orca >/dev/null 2>&1; then
-      orca plugin open localdev.team-hub >/dev/null 2>&1 || true
-    fi
+    open_orca_plugin
     echo "[team-hub] 团队模式工具已开启（新建 Agy 对话生效）。"
     ;;
 

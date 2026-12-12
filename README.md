@@ -8,6 +8,7 @@
   </p>
 
   <p>
+    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca%20Marketplace-pople5201.team--hub-4f46e5?style=flat-square" alt="Orca Plugins Marketplace" /></a>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -146,7 +147,18 @@ stateDiagram-v2
 | 工单流转 ~2s 自动唤醒下游角色 + 单主会话长期复用 | ✅ | ❌（需手动在各终端切换触发） |
 | 实时探测已安装 Agent / 模型 + 统一会话管理 | ✅ | ❌ |
 
-### 方式一：安装到 Orca（主推 · 完整开箱体验）
+### 方式一：在 Orca 插件市场 / Git URL 一键安装（最简 · 推荐）
+
+1. 打开 Orca → **设置 → 插件**（快捷键 `⌘⌥X`）：
+   - **社区插件市场直接搜索**：在插件列表中搜索 **`Team-Hub`**（上架页：[orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)），点击 **审核并安装**；
+   - **或通过 Git URL 立即安装**：点击右上角 **`+ 添加插件` → `从 Git URL…`**，粘贴：
+     ```text
+     https://github.com/pople5201/Orca-agent-team-hub#v1.0.1
+     ```
+2. 确认权限后启用，插件激活时会自动生成便携 `~/.team-hub/mcp-entry.mjs`、同步 `SKILL.md` 并启动 `http://127.0.0.1:3888` 本地全屏看板。
+3. 在 Orca 左侧栏打开 **Team-Hub**，点击 **`+ 建项目`** 选择任意本地 Git 仓库和模板，即可一键拉起整套多角色 Worktree 团队！
+
+### 方式二：从本地源码安装到 Orca（适合二次开发 / 贡献者）
 
 ```bash
 git clone https://github.com/pople5201/Orca-agent-team-hub.git
@@ -160,10 +172,9 @@ cd Orca-agent-team-hub
 3. 自动安装 `SKILL.md` 到 `~/.agents/skills/team-hub/` 及本机已有的 Claude / Codex / Antigravity Skills 目录
 4. 注册并安装 Orca v2 插件（**内置 MCP 服务 + 侧边栏编排面板 + 自动托管 `http://127.0.0.1:3888` 全屏看板**）
 
-> 首次安装 `trusted-worker` 插件时，若 Orca 安全门禁输出确认指纹，按提示补执行 `./scripts/install.sh --approve <fingerprint>` 即可。
-> 安装完成后，在 Orca 左侧栏打开 **Team-Hub**，点击 **`+ 建项目`** 选择任意本地 Git 仓库和模板，即可一键拉起整套多角色 Worktree 团队！
+> 首次安装本地 `trusted-worker` 插件时，若 Orca 安全门禁输出确认指纹，按提示补执行 `./scripts/install.sh --approve <fingerprint>` 即可。
 
-### 方式二：仅单独使用底层 MCP 账本 + Web 看板（无 Orca，精简模式）
+### 方式三：仅单独使用底层 MCP 账本 + Web 看板（无 Orca，精简模式）
 
 如果你暂时没有安装 Orca，也可以仅用底层的 SQLite WAL 账本、Stdio MCP（接入 Claude Code / Codex / Cursor）与手动启动的 Web 看板（**注意：不包含侧边栏插件、自动唤醒与会话编排能力**）：
 

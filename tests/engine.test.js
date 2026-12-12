@@ -291,11 +291,19 @@ describe('1. Engineering hard constraints & manifest invariants', () => {
       fs.readFileSync(path.join(PROJECT_ROOT, 'orca-plugin.json'), 'utf8')
     );
     assert.equal(manifest.manifestVersion, 2);
-    assert.equal(manifest.publisher, 'localdev');
+    assert.equal('publisher' in manifest, false, 'v2 marketplace manifest should omit deprecated publisher field');
     assert.equal(manifest.id, 'team-hub');
     assert.equal(manifest.id.startsWith('orca-'), false);
-    assert.equal(manifest.publisher === 'stablyai', false);
     assert.equal('skills' in (manifest.contributes || {}), false);
+    assert.ok(manifest.icon && fs.existsSync(path.join(PROJECT_ROOT, manifest.icon)), 'manifest.icon must exist');
+    assert.ok(
+      manifest.cover?.path && fs.existsSync(path.join(PROJECT_ROOT, manifest.cover.path)),
+      'manifest.cover.path must exist'
+    );
+    assert.ok(Array.isArray(manifest.screenshots) && manifest.screenshots.length >= 1, 'manifest.screenshots must be non-empty');
+    for (const shot of manifest.screenshots) {
+      assert.ok(shot.path && fs.existsSync(path.join(PROJECT_ROOT, shot.path)), `screenshot must exist: ${shot.path}`);
+    }
   });
 
   test('MCP server exposes exactly 11 tools and every tool requires worktree_path', () => {

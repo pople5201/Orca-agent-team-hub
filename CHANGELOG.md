@@ -2,6 +2,16 @@
 
 All notable changes to **Team-Hub** are documented in this file.
 
+## [1.0.1] - 2026-12-12
+
+### Orca Community Plugins Marketplace
+- **Marketplace Listing Ready**: Removed deprecated `publisher` field from `orca-plugin.json` (derived automatically from GitHub owner `pople5201`), added `author`, `repository`, `homepage`, square app `icon` (`docs/assets/icon.png`), 16:9 `cover` (`docs/assets/orca-cover.jpg`), and `screenshots` (`orca-workspace-demo.png` & `web-board-demo.png`).
+- **One-Click Install Docs**: Documented Orca Community Plugins Marketplace & Git URL (`https://github.com/pople5201/Orca-agent-team-hub#v1.0.1`) installation in `README.md` and `README.en.md`.
+
+### Reliability & Bug Fixes
+- **Fixed `保存并开新对话` (`saveMemberProfile`) no-op in Orca Sidebar**: Stripped `undefined` properties via `toJsonSafe()` before `orca.plugin.request(...)` so Orca's strict `z.json()` IPC validator accepts non-governance worker profiles; pinned `#notice` toast to sticky viewport top with loading states and added regression test coverage.
+- **Eliminated `Team-Hub 邮箱不可用` & Stale Worker Wakes**: Added explicit one-way dispatch hints to handoff prompts and `SKILL.md` so agents never call `orca orchestration reply/send` against synthetic `team_hub`; pruned obsolete `TASK_SUBMITTED` / `TASK_CROSS_REVIEWED` deliveries for workers once a task leaves `IN_REVIEW` (approved/merged/cancelled).
+
 ## [1.0.0] - 2026-12-09
 
 ### Highlights

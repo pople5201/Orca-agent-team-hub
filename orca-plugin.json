@@ -2,12 +2,34 @@
   "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "execution": "trusted-worker",
-  "publisher": "localdev",
   "id": "team-hub",
   "name": "Team-Hub",
-  "version": "1.0.0",
-  "description": "Multi-model 3-tier team orchestration ledger (Lead, PM, Claude UI, Codex BE, Grok Core, AGY SEO) with SQLite WAL state machine.",
+  "version": "1.0.1",
+  "description": "Multi-model 3-tier AI dev team orchestration ledger (Lead -> PM -> Workers) with SQLite WAL state machine, isolated Git Worktrees, Stdio MCP, sidebar panel, and a local Web Board.",
+  "author": {
+    "name": "pople5201",
+    "url": "https://github.com/pople5201"
+  },
+  "homepage": "https://github.com/pople5201/Orca-agent-team-hub",
+  "repository": "https://github.com/pople5201/Orca-agent-team-hub",
   "license": "MIT",
+  "icon": "docs/assets/icon.png",
+  "cover": {
+    "path": "docs/assets/orca-cover.jpg",
+    "alt": "Team-Hub multi-model 3-tier AI dev team orchestration ledger for Orca"
+  },
+  "screenshots": [
+    {
+      "path": "docs/assets/orca-workspace-demo.png",
+      "alt": "Team-Hub sidebar panel inside an Orca 3-pane multi-model workspace",
+      "caption": "3-pane Orca workspace with grouped role worktrees, live MCP chat, and Team-Hub control panel"
+    },
+    {
+      "path": "docs/assets/web-board-demo.png",
+      "alt": "Team-Hub full-screen Obsidian Glass local Web Board",
+      "caption": "Zero-build full-screen local Web Board (127.0.0.1:3888) with role matrix, 5-column Kanban, and VETO ledger"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.276"
   },

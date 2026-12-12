@@ -218,7 +218,7 @@ if [[ -n "$ORCA_INSTALL_NOTE" ]]; then
 fi
 cat <<EOF
 Orca users (Zero extra config needed!):
-  - Sidebar Panel : Open "Team-Hub" in Orca left sidebar (or run: orca plugin open localdev.team-hub)
+  - Sidebar Panel : Open "Team-Hub" in Orca left sidebar (or run: orca plugin open pople5201.team-hub / local.team-hub)
   - MCP Server    : Auto-registered via portable ~/.team-hub/mcp-entry.mjs
   - Web Board     : Auto-hosted at http://127.0.0.1:3888 while Orca is running
   - Quick Start   : Click "+ 建项目" in the Team-Hub panel to scaffold a multi-role team!

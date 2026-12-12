@@ -8,6 +8,7 @@
   </p>
 
   <p>
+    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca%20Marketplace-pople5201.team--hub-4f46e5?style=flat-square" alt="Orca Plugins Marketplace" /></a>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -121,7 +122,18 @@ flowchart LR
 | ~2s handoff auto-wake + single primary session reuse | ✅ | ❌ (manual handoffs) |
 | Live Agent/model discovery + unified session manager | ✅ | ❌ |
 
-### Option A: Install into Orca (Primary · Full Experience)
+### Option A: Install from Orca Plugins Marketplace or Git URL (Recommended)
+
+1. Open **Orca → Settings → Plugins** (`⌘⌥X`):
+   - **Community Marketplace**: Search **`Team-Hub`** ([orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)) and click **Review & Install**;
+   - **Or install immediately from Git URL**: Click **`+ Add Plugin` → `From a Git URL…`** and paste:
+     ```text
+     https://github.com/pople5201/Orca-agent-team-hub#v1.0.1
+     ```
+2. Approve capabilities and enable. On activation, Team-Hub automatically bootstraps `~/.team-hub/mcp-entry.mjs`, syncs `SKILL.md` to your local CLI skill homes, and hosts the full-screen Web Board at `http://127.0.0.1:3888`.
+3. Open **Team-Hub** in Orca's sidebar and click **`+ 建项目`** to scaffold a multi-role team on any Git repo!
+
+### Option B: Install from Local Source into Orca (For Contributors / Dev)
 
 ```bash
 git clone https://github.com/pople5201/Orca-agent-team-hub.git
@@ -129,9 +141,9 @@ cd Orca-agent-team-hub
 ./scripts/install.sh
 ```
 
-This single script runs the test suite, generates the portable `~/.team-hub/mcp-entry.mjs` launcher, syncs `SKILL.md` to your local agent skill homes, registers the Orca v2 plugin, and hosts the local Web Board at `http://127.0.0.1:3888`. Open **Team-Hub** in Orca's sidebar and click **`+ 建项目`** to scaffold a multi-role team on any Git repo.
+This single script runs the test suite, generates the portable `~/.team-hub/mcp-entry.mjs` launcher, syncs `SKILL.md` to your local agent skill homes, registers the Orca v2 plugin, and hosts the local Web Board at `http://127.0.0.1:3888`.
 
-### Option B: Ledger + Web Board Only (Without Orca · Lite Mode)
+### Option C: Ledger + Web Board Only (Without Orca · Lite Mode)
 
 If you don't use Orca yet, you can still attach the underlying Stdio MCP ledger to Claude Code / Codex / Cursor and run the local Web Board manually (**note: sidebar UI, auto-wake, and session management are Orca-only**):
 
