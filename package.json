@@ -32,11 +32,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/pople5201/agent-team-hub.git"
+    "url": "https://github.com/pople5201/Orca-agent-team-hub.git"
   },
-  "homepage": "https://github.com/pople5201/agent-team-hub#readme",
+  "homepage": "https://github.com/pople5201/Orca-agent-team-hub#readme",
   "bugs": {
-    "url": "https://github.com/pople5201/agent-team-hub/issues"
+    "url": "https://github.com/pople5201/Orca-agent-team-hub/issues"
   },
   "license": "MIT"
 }

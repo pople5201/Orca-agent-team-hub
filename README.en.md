@@ -9,8 +9,8 @@
 
   <p>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
-    <a href="https://github.com/pople5201/agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
-    <a href="https://github.com/pople5201/agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
+    <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6366f1.svg?style=flat-square" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >=22.5" />
     <img src="https://img.shields.io/badge/Dependencies-Zero%20Native%20Deps-0ea5e9?style=flat-square" alt="Zero Dependencies" />
@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <a href="README.md">简体中文</a> · <strong>English</strong> · <a href="https://github.com/pople5201/agent-team-hub/releases">Releases</a> · <a href="https://github.com/pople5201/agent-team-hub/discussions">Discussions</a>
+    <a href="README.md">简体中文</a> · <strong>English</strong> · <a href="https://github.com/pople5201/Orca-agent-team-hub/releases">Releases</a> · <a href="https://github.com/pople5201/Orca-agent-team-hub/discussions">Discussions</a>
   </p>
 </div>
 
@@ -124,8 +124,8 @@ flowchart LR
 ### Option A: Install into Orca (Primary · Full Experience)
 
 ```bash
-git clone https://github.com/pople5201/agent-team-hub.git
-cd agent-team-hub
+git clone https://github.com/pople5201/Orca-agent-team-hub.git
+cd Orca-agent-team-hub
 ./scripts/install.sh
 ```
 
@@ -136,8 +136,8 @@ This single script runs the test suite, generates the portable `~/.team-hub/mcp-
 If you don't use Orca yet, you can still attach the underlying Stdio MCP ledger to Claude Code / Codex / Cursor and run the local Web Board manually (**note: sidebar UI, auto-wake, and session management are Orca-only**):
 
 ```bash
-git clone https://github.com/pople5201/agent-team-hub.git
-cd agent-team-hub
+git clone https://github.com/pople5201/Orca-agent-team-hub.git
+cd Orca-agent-team-hub
 ./scripts/install.sh --skip-orca
 ```
 

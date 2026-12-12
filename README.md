@@ -9,8 +9,8 @@
 
   <p>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
-    <a href="https://github.com/pople5201/agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
-    <a href="https://github.com/pople5201/agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
+    <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6366f1.svg?style=flat-square" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.5-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >=22.5" />
     <img src="https://img.shields.io/badge/Dependencies-Zero%20Native%20Deps-0ea5e9?style=flat-square" alt="Zero Dependencies" />
@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <strong>简体中文</strong> · <a href="README.en.md">English</a> · <a href="https://github.com/pople5201/agent-team-hub/releases">版本发布 (Releases)</a> · <a href="https://github.com/pople5201/agent-team-hub/discussions">架构讨论 (Discussions)</a>
+    <strong>简体中文</strong> · <a href="README.en.md">English</a> · <a href="https://github.com/pople5201/Orca-agent-team-hub/releases">版本发布 (Releases)</a> · <a href="https://github.com/pople5201/Orca-agent-team-hub/discussions">架构讨论 (Discussions)</a>
   </p>
 </div>
 
@@ -149,8 +149,8 @@ stateDiagram-v2
 ### 方式一：安装到 Orca（主推 · 完整开箱体验）
 
 ```bash
-git clone https://github.com/pople5201/agent-team-hub.git
-cd agent-team-hub
+git clone https://github.com/pople5201/Orca-agent-team-hub.git
+cd Orca-agent-team-hub
 ./scripts/install.sh
 ```
 
@@ -168,8 +168,8 @@ cd agent-team-hub
 如果你暂时没有安装 Orca，也可以仅用底层的 SQLite WAL 账本、Stdio MCP（接入 Claude Code / Codex / Cursor）与手动启动的 Web 看板（**注意：不包含侧边栏插件、自动唤醒与会话编排能力**）：
 
 ```bash
-git clone https://github.com/pople5201/agent-team-hub.git
-cd agent-team-hub
+git clone https://github.com/pople5201/Orca-agent-team-hub.git
+cd Orca-agent-team-hub
 ./scripts/install.sh --skip-orca
 ```
 
