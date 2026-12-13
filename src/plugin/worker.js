@@ -46,6 +46,7 @@ import {
   getProjectBoardById,
   humanAddTaskComment,
   humanArbitrateTask,
+  isMergedPmGovernance,
   humanForceUnlockTask,
   humanReviewEpic,
   listHumanDecisionsFromDb,
@@ -721,7 +722,11 @@ function buildRoleStartupPrompt(memberOrRole, worktreePath, extraPrompt = '') {
   if (role === 'lead') {
     base = `已进入 Team-Hub 总负责人 (${label} / lead) 工作区（worktree_path: ${worktreePath}）。请先调用 team_status 查看当前项目状态、团队成员配置与架构规范，然后与我对齐目标并由你立项（epic_manage）交付给总控 pm；所有汇总与拍板问题统一由你向我汇报。`;
   } else if (role === 'pm') {
-    base = `已进入 Team-Hub 总控 (${label} / pm) 工作区（worktree_path: ${worktreePath}）。请调用 team_status 查看当前 Epic、已配置的职能成员列表、待验收工单与就绪队列，按团队规约拆单派发、验收并合并至集成分支，全部达标后向总负责人 lead 汇报。`;
+    if (member.merged_governance) {
+      base = `已进入 Team-Hub 总控兼负责人 (${label} / pm) 工作区（worktree_path: ${worktreePath}）。当前项目未配置独立总负责人 (lead)，已自动开启「精简双层模式」：请先调用 team_status 查看当前项目状态、团队成员与决策清单，可直接与我对齐目标、调用 epic_manage(create/finalize_review) 立项与终审、用 decision_record 记录架构规范与否决红线、拆单派发给执行者并合并验收，完成后直接向我汇报。`;
+    } else {
+      base = `已进入 Team-Hub 总控 (${label} / pm) 工作区（worktree_path: ${worktreePath}）。请调用 team_status 查看当前 Epic、已配置的职能成员列表、待验收工单与就绪队列，按团队规约拆单派发、验收并合并至集成分支，全部达标后向总负责人 lead 汇报。`;
+    }
   } else {
     const interactiveHint =
       role === 'agy_seo' || member.manual_only
@@ -1584,6 +1589,9 @@ async function maybeAutoWakeOnNewEvents(orca, settings) {
 
         let boardChanged = false;
         const enqueueItems = [];
+        const mergedPm = isMergedPmGovernance(entry.db);
+        const topGovRole = mergedPm ? 'pm' : 'lead';
+        const topGovLabel = mergedPm ? '总控 (pm · 兼负责人)' : '总负责人 (lead)';
 
         for (const ev of newEvents) {
           if (ev.event_type === 'ROLE_WAKE_DISPATCHED') continue;
@@ -1602,16 +1610,21 @@ async function maybeAutoWakeOnNewEvents(orca, settings) {
                 title: `Team-Hub · ${p.name}`,
                 body:
                   ev.event_type === 'EPIC_READY_FOR_LEAD'
-                    ? `Epic ${ev.epic_id} 已全部合并，待总负责人 (lead) 终审汇报。`
-                    : `工单 ${ev.task_id} 已升级至 NEEDS_LEAD，请由总负责人 (lead) 裁决。`,
+                    ? `Epic ${ev.epic_id} 已全部合并，待${topGovLabel}终审汇报。`
+                    : `工单 ${ev.task_id} 已升级至 NEEDS_LEAD，请由${topGovLabel}裁决。`,
               })
               .catch(() => {});
           }
 
           // Explicit `notify_role` MCP call ALWAYS enqueues (even when automatic handoff wake is paused!)
           if (ev.event_type === 'ROLE_NOTIFY_REQUESTED' && payload.target_role) {
+            const effectiveTargetRole =
+              mergedPm && payload.target_role === 'lead' ? 'pm' : payload.target_role;
+            if (effectiveTargetRole === ev.actor_role && payload.target_role === 'lead' && mergedPm) {
+              continue;
+            }
             enqueueItems.push({
-              role: payload.target_role,
+              role: effectiveTargetRole,
               dedupKey: `notify:${ev.id}`,
               subject: `来自 ${payload.from_role || ev.actor_role} 的唤醒通知`,
               note: `${payload.message || '请查看最新 Team-Hub 账本并推进下一步。'}（发起方：${payload.from_role || ev.actor_role}${ev.epic_id ? ` · ${ev.epic_id}` : ''}${ev.task_id ? ` · ${ev.task_id}` : ''}）`,
@@ -1625,13 +1638,16 @@ async function maybeAutoWakeOnNewEvents(orca, settings) {
           if (!settings.autoWakeOnHandoff) continue;
 
           if (ev.event_type === 'EPIC_CREATED') {
-            enqueueItems.push({
-              role: 'pm',
-              dedupKey: `epic:${ev.epic_id}:created`,
-              subject: `新 Epic 立项：${ev.epic_id}`,
-              note: `总负责人已立项 ${ev.epic_id}「${payload.title || ''}」（集成分支：${payload.integration_branch || ''}）。请立即调用 team_status 读取 arch_spec 与决策清单，初始化集成分支并拆解原子工单派发给执行者。`,
-              triggerEventId: ev.id,
-            });
+            // In 2-tier merged mode, `pm` created the Epic itself — never self-ping `pm` redundantly.
+            if (ev.actor_role !== 'pm') {
+              enqueueItems.push({
+                role: 'pm',
+                dedupKey: `epic:${ev.epic_id}:created`,
+                subject: `新 Epic 立项：${ev.epic_id}`,
+                note: `总负责人已立项 ${ev.epic_id}「${payload.title || ''}」（集成分支：${payload.integration_branch || ''}）。请立即调用 team_status 读取 arch_spec 与决策清单，初始化集成分支并拆解原子工单派发给执行者。`,
+                triggerEventId: ev.id,
+              });
+            }
           } else if (ev.event_type === 'TASK_CREATED' && ev.task_id) {
             const snap = await getProjectBoardById(p.project_id, { includeEvents: false, sweep: false });
             const createdTask = (snap.tasks || []).find((t) => t.id === ev.task_id);
@@ -1717,23 +1733,27 @@ async function maybeAutoWakeOnNewEvents(orca, settings) {
             ev.event_type === 'TASK_ESCALATED' ||
             ev.event_type === 'EPIC_READY_FOR_LEAD'
           ) {
-            enqueueItems.push({
-              role: 'lead',
-              dedupKey:
-                ev.event_type === 'EPIC_READY_FOR_LEAD'
-                  ? `epic:${ev.epic_id}:ready_for_lead`
-                  : `task:${ev.task_id}:escalated`,
-              subject:
-                ev.event_type === 'EPIC_READY_FOR_LEAD'
-                  ? `Epic 待终审：${ev.epic_id}`
-                  : `死锁单待裁决：${ev.task_id}`,
-              note:
-                ev.event_type === 'EPIC_READY_FOR_LEAD'
-                  ? `Epic ${ev.epic_id} 所有工单已合并至集成分支，请终审并向用户汇报成果。`
-                  : `工单 ${ev.task_id} 触发升级（NEEDS_LEAD），请查看上下文并通过 task_arbitrate(action="resolve") 裁决。`,
-              triggerEventId: ev.id,
-              urgent: true,
-            });
+            // In 2-tier merged mode (`topGovRole === 'pm'`), skip self-waking `pm` for actions `pm` itself just triggered
+            const skipSelfWake = mergedPm && ev.actor_role === 'pm' && ev.event_type !== 'TASK_AUTO_ESCALATED';
+            if (!skipSelfWake) {
+              enqueueItems.push({
+                role: topGovRole,
+                dedupKey:
+                  ev.event_type === 'EPIC_READY_FOR_LEAD'
+                    ? `epic:${ev.epic_id}:ready_for_lead`
+                    : `task:${ev.task_id}:escalated`,
+                subject:
+                  ev.event_type === 'EPIC_READY_FOR_LEAD'
+                    ? `Epic 待终审：${ev.epic_id}`
+                    : `死锁单待裁决：${ev.task_id}`,
+                note:
+                  ev.event_type === 'EPIC_READY_FOR_LEAD'
+                    ? `Epic ${ev.epic_id} 所有工单已合并至集成分支，请终审并向用户汇报成果。`
+                    : `工单 ${ev.task_id} 触发升级（NEEDS_LEAD），请查看上下文并通过 task_arbitrate(action="resolve") 裁决${mergedPm ? '（如需用户拍板可调用 decision_record(action="ask_human")）' : ''}。`,
+                triggerEventId: ev.id,
+                urgent: true,
+              });
+            }
           }
         }
 
@@ -1927,8 +1947,9 @@ async function monitorGovernanceDriftAndContext(orca) {
               (hd) => hd.role === m.role
             );
             const liveUpdMs = Number(liveCli.updatedAt || 0);
+            const topGovForProject = snap.top_governance_role || 'lead';
             const detected =
-              m.role === 'lead' || liveCli.state === 'waiting' || liveCli.state === 'blocked'
+              m.role === topGovForProject || liveCli.state === 'waiting' || liveCli.state === 'blocked'
                 ? detectHumanDecisionNeededInMessage(liveCli.lastAssistantMessage || '', {
                     state: liveCli.state,
                     role: m.role,
@@ -2028,6 +2049,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
       const epics = snap.epics || [];
       const targets = [];
 
+      const topGovBacklogRole = snap.top_governance_role || 'lead';
       // 1) OPEN Epic with 0 active (non-cancelled) tasks -> enqueue `pm`
       for (const ep of epics) {
         if (ep.status === 'OPEN') {
@@ -2044,7 +2066,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
           }
         } else if (ep.status === 'READY_FOR_LEAD') {
           targets.push({
-            role: 'lead',
+            role: topGovBacklogRole,
             dedupTag: `epic:${ep.id}:ready`,
             subject: `Epic 待终审：${ep.id}`,
             note: `Epic ${ep.id}「${ep.title}」所有工单已合并至集成分支，请终审并向用户汇报。`,
@@ -2052,7 +2074,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
         }
       }
 
-      // 2) IN_REVIEW tasks -> enqueue `pm`; NEEDS_LEAD -> enqueue `lead`
+      // 2) IN_REVIEW tasks -> enqueue `pm`; NEEDS_LEAD -> enqueue top governance role (`lead` or merged `pm`)
       for (const t of tasks) {
         if (t.status === 'IN_REVIEW') {
           targets.push({
@@ -2063,7 +2085,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
           });
         } else if (t.status === 'NEEDS_LEAD') {
           targets.push({
-            role: 'lead',
+            role: topGovBacklogRole,
             dedupTag: `escalated:${t.id}:v${t.version || 1}`,
             subject: `死锁单待裁决：${t.id}`,
             note: `工单 ${t.id}「${t.title}」处于 NEEDS_LEAD 待裁决状态，请查看原因并仲裁。`,

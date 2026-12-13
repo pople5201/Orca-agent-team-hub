@@ -70,9 +70,11 @@ import {
   selectBestMatchingWebTab,
 } from '../src/core/ego-web-bridge.js';
 import {
+  addGitMemberToProject,
   bindPrimaryChatSession,
   inspectGitRepoBaseRef,
   provisionGitTeamProject,
+  removeMemberFromProject,
   updateMemberProfile,
 } from '../src/core/provision.js';
 import {
@@ -1899,7 +1901,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
       assert.equal(catRes.status, 200);
       const catalog = await catRes.json();
       assert.ok(catalog.templates.some((t) => t.id === 'web_site' && t.roles.length === 9));
-      assert.ok(catalog.templates.some((t) => t.id === 'lite_tool' && t.roles.length === 4));
+      assert.ok(catalog.templates.some((t) => t.id === 'lite_tool' && t.roles.length === 3));
       assert.ok(catalog.templates.some((t) => t.id === 'research_intel'));
       assert.ok(catalog.templates.some((t) => t.id === 'content_studio'));
       assert.ok(catalog.templates.some((t) => t.id === 'software_dev'));
@@ -2273,7 +2275,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     assert.equal(uiRow.label, 'UI 审美创作');
   });
 
-  test('provisions lite_tool 4-role template and enforces builder -> qa_review independent cross-review', async () => {
+  test('provisions lite_tool 3-role merged PM governance, full Epic/decision/arbitrate lifecycle & live toggle with lead', async () => {
     const base = makeTempDir('team-hub-lite-tool-');
     const homeDir = path.join(base, 'hub-home');
     const repoDir = path.join(base, 'reconcile-cli');
@@ -2288,6 +2290,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     const env = { ...process.env, TEAM_HUB_HOME: homeDir };
     delete env.TEAM_HUB_ROLE;
 
+    // 1) Provision 3-role lite_tool template (no separate lead)
     const prov = await provisionGitTeamProject({
       repoPath: repoDir,
       templateId: 'lite_tool',
@@ -2297,18 +2300,77 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     assert.equal(prov.template_id, 'lite_tool');
     assert.deepEqual(
       prov.members.map((m) => m.role),
-      ['lead', 'pm', 'builder', 'qa_review']
+      ['pm', 'builder', 'qa_review']
     );
 
     const wtByRole = Object.fromEntries(prov.members.map((m) => [m.role, m.worktree_path]));
+
+    // 2) team_status & compacted MCP/Panel payloads expose merged_pm governance mode
+    const st = await getTeamStatus({ worktreePath: wtByRole.pm, env });
+    assert.equal(st.governance_mode, 'merged_pm');
+    assert.equal(st.top_governance_role, 'pm');
+    assert.ok(st.governance_note && st.governance_note.includes('总控兼负责人'));
+    assert.equal(st.members.find((m) => m.role === 'pm')?.merged_governance, true);
+    const mcpCompact = compactTeamStatusForMcp(st);
+    assert.equal(mcpCompact.governance_mode, 'merged_pm');
+    assert.equal(mcpCompact.top_governance_role, 'pm');
+    const ipcCompact = compactBoardForPanelIpc(st);
+    assert.equal(ipcCompact.governance_mode, 'merged_pm');
+
+    // 3) PM directly creates Epic & records/supersedes decisions in merged mode
     const { epic } = await manageEpic({
-      worktreePath: wtByRole.lead,
+      worktreePath: wtByRole.pm,
       action: 'create',
       title: 'Reconciliation Engine MVP',
       goal: 'Parse statements and output matched/unmatched diff',
       archSpec: 'Use integer cents to avoid float drift',
       env,
     });
+    const { decision } = await recordDecision({
+      worktreePath: wtByRole.pm,
+      action: 'add',
+      epicId: epic.id,
+      title: 'No float arithmetic for money',
+      decisionType: 'VETO',
+      rationale: 'IEEE-754 causes penny drift',
+      forbiddenPattern: 'parseFloat(amount)',
+      env,
+    });
+    assert.equal(decision.decision_type, 'VETO');
+    await recordDecision({
+      worktreePath: wtByRole.pm,
+      action: 'supersede',
+      decisionId: decision.id,
+      reason: 'Replaced by BigInt cents spec',
+      env,
+    });
+
+    // Workers STILL cannot create Epics or record decisions
+    await assert.rejects(
+      () =>
+        manageEpic({
+          worktreePath: wtByRole.builder,
+          action: 'create',
+          title: 'Unauthorized',
+          goal: 'nope',
+          archSpec: 'nope',
+          env,
+        }),
+      (err) => err?.code === 'PERMISSION_DENIED'
+    );
+
+    // 4) Builder notifies "lead" -> cleanly rerouted to "pm" in merged mode
+    const nRes = await notifyRole({
+      worktreePath: wtByRole.builder,
+      targetRole: 'lead',
+      message: 'Need rule clarification',
+      epicId: epic.id,
+      env,
+    });
+    assert.equal(nRes.notification.target_role, 'pm');
+    assert.equal(nRes.notification.rerouted_from, 'lead');
+
+    // 5) Full task -> escalate -> PM resolve -> submit -> cross_review -> merge -> PM finalize Epic
     const { task } = await createTask({
       worktreePath: wtByRole.pm,
       epicId: epic.id,
@@ -2318,6 +2380,24 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
       env,
     });
     assert.equal(task.requires_screenshot, false);
+
+    // Escalate to NEEDS_LEAD and verify PM can arbitrate/resolve in merged mode
+    await arbitrateTask({
+      worktreePath: wtByRole.builder,
+      taskId: task.id,
+      action: 'escalate',
+      reason: 'Need rounding rule confirmation',
+      env,
+    });
+    const resolved = await arbitrateTask({
+      worktreePath: wtByRole.pm,
+      taskId: task.id,
+      action: 'resolve',
+      ruling: 'Use HALF_EVEN integer cents rounding',
+      nextStatus: 'PENDING',
+      env,
+    });
+    assert.equal(resolved.task.status, 'PENDING');
 
     const claim = await claimTask({ worktreePath: wtByRole.builder, taskId: task.id, env });
     fs.writeFileSync(path.join(wtByRole.builder, 'matcher.js'), 'export const match = () => true;\n');
@@ -2336,7 +2416,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
       env,
     });
 
-    // Author self-review MUST be blocked
+    // Author self-review MUST still be blocked
     await assert.rejects(
       () =>
         reviewTask({
@@ -2361,6 +2441,75 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     });
     assert.equal(xrev.task.cross_review_by, 'qa_review');
     assert.equal(xrev.task.cross_review_verdict, 'LGTM');
+
+    // PM gates, merges & finalizes the Epic in merged mode
+    await reviewTask({
+      worktreePath: wtByRole.pm,
+      taskId: task.id,
+      mode: 'pm_gate',
+      verdict: 'approve',
+      reviewNotes: 'Approved after qa_review LGTM',
+      env,
+    });
+    await mergeTask({
+      worktreePath: wtByRole.pm,
+      taskId: task.id,
+      mergeCommitSha: commitSha,
+      mergeNotes: 'Merged into integration branch',
+      env,
+    });
+    const fin = await manageEpic({
+      worktreePath: wtByRole.pm,
+      action: 'finalize_review',
+      epicId: epic.id,
+      verdict: 'approve',
+      note: 'MVP verified and ready for user',
+      finalCommitSha: commitSha,
+      env,
+    });
+    assert.equal(fin.epic.status, 'APPROVED');
+
+    // 6) Adding `lead` back immediately restores strict 3-tier mode (pm loses lead-only create)
+    await addGitMemberToProject({
+      projectId: prov.project_id,
+      role: 'lead',
+      label: '总负责人',
+      env,
+    });
+    const st3 = await getTeamStatus({ worktreePath: wtByRole.pm, env });
+    assert.equal(st3.governance_mode, 'three_tier');
+    assert.equal(st3.top_governance_role, 'lead');
+    await assert.rejects(
+      () =>
+        manageEpic({
+          worktreePath: wtByRole.pm,
+          action: 'create',
+          title: 'Blocked in 3-tier',
+          goal: 'should fail',
+          archSpec: 'should fail',
+          env,
+        }),
+      (err) => err?.code === 'PERMISSION_DENIED'
+    );
+
+    // 7) Removing `lead` again immediately restores 2-tier merged_pm governance
+    await removeMemberFromProject({
+      projectId: prov.project_id,
+      role: 'lead',
+      deleteWorktree: true,
+      env,
+    });
+    const st2Again = await getTeamStatus({ worktreePath: wtByRole.pm, env });
+    assert.equal(st2Again.governance_mode, 'merged_pm');
+    const { epic: epic2 } = await manageEpic({
+      worktreePath: wtByRole.pm,
+      action: 'create',
+      title: 'Phase 2 Auto-Scheduler',
+      goal: 'Run daily reconciliation cron',
+      archSpec: 'Idempotent daily run',
+      env,
+    });
+    assert.equal(epic2.status, 'OPEN');
   });
 });
 

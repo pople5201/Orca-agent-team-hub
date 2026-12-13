@@ -982,8 +982,8 @@
             '<div style="line-height:1.45;word-break:break-word">' + esc(d.question) + '</div>' +
             optsHtml +
             '<div class="row" style="flex-wrap:nowrap">' +
-              '<input class="hdec-reply-input" id="hdecIn-' + esc(d.id) + '" placeholder="直接输入你的决定，一步发回总负责人…" style="flex:1;min-width:0" />' +
-              '<button class="primary sm hdec-send-btn" data-project-id="' + esc(d.project_id) + '" data-decision-id="' + esc(d.id) + '">发送</button>' +
+              '<input class="hdec-reply-input" id="hdecIn-' + esc(d.id) + '" placeholder="直接输入你的决定，一步发回' + esc(d.role === 'pm' ? '总控' : '总负责人') + '…" style="flex:1;min-width:0" />' +
+              '<button class="primary sm hdec-send-btn" data-project-id="' + esc(d.project_id) + '" data-decision-id="' + esc(d.id) + '" data-role-label="' + esc(d.role === 'pm' ? '总控' : '总负责人') + '">发送</button>' +
             '</div>' +
             '<div class="row">' +
               '<button class="sm hdec-jump-btn" data-project-id="' + esc(d.project_id) + '" data-role="' + esc(d.role) + '">跳去对话查看全文</button>' +
@@ -1001,7 +1001,7 @@
                 decisionId: btn.dataset.decisionId,
                 chosenOption: btn.dataset.option,
               }, { timeoutMs: 25000 });
-              showNotice('已把你的选择发给总负责人：' + btn.dataset.option);
+              showNotice('已把你的选择发给对话：' + btn.dataset.option);
               await loadAll({ background: false });
             } catch (err) {
               showNotice('发送失败：' + (err?.message || String(err)), true);
@@ -1023,7 +1023,7 @@
                 decisionId: did,
                 replyText: text,
               }, { timeoutMs: 25000 });
-              showNotice('已将你的决定直接发回总负责人主会话');
+              showNotice('已将你的决定直接发回' + (btn.dataset.roleLabel || '总负责人') + '主会话');
               await loadAll({ background: false });
             } catch (err) {
               showNotice('发送失败：' + (err?.message || String(err)), true);
@@ -1312,7 +1312,7 @@
 
           const epicFooterHtml = canReviewEpic
             ? '<div class="op-drawer">' +
-                '<input id="panelEpicNote" placeholder="应急人工终审备注（日常由总负责人 Lead 向你汇报确认）" />' +
+                '<input id="panelEpicNote" placeholder="应急人工终审备注（日常由总负责人/总控向你汇报确认）" />' +
                 '<div class="row">' +
                   '<button id="panelEpicApprove" class="primary sm">通过 Epic</button>' +
                   '<button id="panelEpicReject" class="danger sm">打回 Epic</button>' +
@@ -1375,7 +1375,10 @@
             };
           }
         } else {
-          epicBox.innerHTML = '<div class="card"><span class="muted">尚未立项 Epic — 点下方「总负责人 → 启动对话」直接聊天发需求即可。</span></div>';
+          const isMergedPm = ui.board?.governance_mode === 'merged_pm';
+          epicBox.innerHTML = isMergedPm
+            ? '<div class="card"><span class="muted">尚未立项 Epic（<strong>精简双层模式：总控兼负责人</strong>）— 点下方「总控 → 定位主会话 / 启动对话」直接聊天发需求并由总控直接立项拆单即可。</span></div>'
+            : '<div class="card"><span class="muted">尚未立项 Epic — 点下方「总负责人 → 启动对话」直接聊天发需求即可。</span></div>';
         }
 
         const content = document.getElementById('content');
@@ -1670,6 +1673,7 @@
               '<div class="between">' +
                 '<div><strong>' + esc(m.label) + '</strong> <span class="mono muted">' + esc(m.role) + '</span>' +
                   (isGov ? ' <span class="pill" title="代码级硬锁：仅人工有权新开对话">🔒 人工开窗</span>' : '') +
+                  (m.merged_governance ? ' <span class="pill accent" title="当前项目未配置独立总负责人 (lead)，总控 (pm) 自动兼任总负责人，可直接立项/录决策/裁决/终审">⚡ 兼总负责人</span>' : '') +
                 '</div>' +
                 '<span class="' + statusClass + '">' + esc(statusText) + '</span>' +
               '</div>' +

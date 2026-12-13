@@ -2,6 +2,13 @@
 
 All notable changes to **Team-Hub** are documented in this file.
 
+## [1.0.3] - 2026-12-13
+
+### 2-Tier Merged PM Governance (`merged_pm`)
+- **Single-Chat Governance When No `lead` Exists**: Whenever a project has no active `lead` member (either via `lite_tool` 3-role preset, unchecking `lead` during provisioning, or deleting `lead` later), Team-Hub automatically enters `governance_mode: "merged_pm"`. `pm` inherits `epic_manage(create/finalize_review)`, `decision_record(add/supersede)`, and `task_arbitrate(resolve)` authority while strict 3-tier separation remains untouched whenever an active `lead` exists.
+- **Leaner 3-Role `lite_tool` Template**: Streamlined `lite_tool` to 3 roles (`pm` 总控兼负责人 + `builder` + `qa_review`) so lightweight scripts, reconciliation dashboards, and internal tools need only one governance chat while preserving independent cross-model blind review.
+- **End-to-End Routing & UI Parity**: Updated Orca worker wake/escalation/backlog routing, auto human-decision detection, `notify_role("lead")` rerouting, startup prompts, and sidebar panel badges (`⚡ 兼总负责人`) to adapt seamlessly between 3-tier and 2-tier merged modes.
+
 ## [1.0.2] - 2026-12-13
 
 ### New Project Template

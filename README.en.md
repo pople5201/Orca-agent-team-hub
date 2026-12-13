@@ -128,7 +128,7 @@ flowchart LR
    - **Community Marketplace**: Search **`Team-Hub`** ([orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)) and click **Review & Install**;
    - **Or install immediately from Git URL**: Click **`+ Add Plugin` → `From a Git URL…`** and paste:
      ```text
-     https://github.com/pople5201/Orca-agent-team-hub#v1.0.2
+     https://github.com/pople5201/Orca-agent-team-hub#v1.0.3
      ```
 2. Approve capabilities and enable. On activation, Team-Hub automatically bootstraps `~/.team-hub/mcp-entry.mjs`, syncs `SKILL.md` to your local CLI skill homes, and hosts the full-screen Web Board at `http://127.0.0.1:3888`.
 3. Open **Team-Hub** in Orca's sidebar and click **`+ 建项目`** to scaffold a multi-role team on any Git repo!

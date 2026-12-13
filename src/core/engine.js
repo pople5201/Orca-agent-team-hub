@@ -65,6 +65,28 @@ function assertRole(identity, allowedRoles, actionName) {
   }
 }
 
+/**
+ * 2-tier Merged Governance Mode:
+ * When a project has NO active `lead` member (e.g. `lite_tool` 3-role preset, or user removed `lead`),
+ * `pm` automatically inherits top-level Lead authority so a single chat handles both Lead & PM duties.
+ * Whenever an active `lead` exists, strict 3-tier separation is preserved unconditionally.
+ */
+export function isMergedPmGovernance(db) {
+  const members = listMemberProfilesFromDb(db);
+  return members.some((m) => m.role === 'pm' && m.enabled && m.merged_governance);
+}
+
+function assertLeadOrMergedPm(db, identity, actionName) {
+  if (identity.role === 'lead') return;
+  if (identity.role === 'pm' && isMergedPmGovernance(db)) return;
+  const allowed = isMergedPmGovernance(db) ? ['lead', 'pm'] : ['lead'];
+  throw new TeamHubError(
+    'PERMISSION_DENIED',
+    `Role "${identity.role}" is not permitted to perform "${actionName}". Allowed: ${allowed.join(', ')}.`,
+    { role: identity.role, allowedRoles: allowed, actionName }
+  );
+}
+
 function assertWorkerRole(identity, actionName) {
   if (identity.tier !== 'worker') {
     throw new TeamHubError(
@@ -380,7 +402,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
             .prepare(
               `SELECT id FROM events
                WHERE actor_role = 'pm' AND task_id = ? AND created_at > ?
-                 AND event_type IN ('TASK_APPROVED','TASK_MERGED','TASK_CHANGES_REQUESTED','TASK_CANCELLED')
+                 AND event_type IN ('TASK_APPROVED','TASK_MERGED','TASK_CHANGES_REQUESTED','TASK_CANCELLED','TASK_ARBITRATED')
                LIMIT 1`
             )
             .get(ev.task_id, ev.created_at);
@@ -1009,7 +1031,7 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
   for (const h of hbRows) addRole(h.role, false);
   for (const r of taskRoles) addRole(r, true);
 
-  return orderedRoles.map((role) => {
+  const rawMembers = orderedRoles.map((role) => {
     const meta = getRoleMeta(role);
     const tplRole = tplRoleMap.get(role) || null;
     const prof = byRole.get(role);
@@ -1065,6 +1087,12 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
       heartbeat: hb || null,
     };
   });
+
+  const hasActiveLead = rawMembers.some((m) => m.role === 'lead' && m.enabled);
+  return rawMembers.map((m) => ({
+    ...m,
+    merged_governance: !hasActiveLead && m.role === 'pm' && m.enabled,
+  }));
 }
 
 function getMemberNotes(db, role) {
@@ -1416,10 +1444,19 @@ export function buildBoardSnapshot(
 
   const repoRootMeta = db.prepare(`SELECT value FROM meta WHERE key = 'repo_root'`).get();
   const depSyncConfig = loadDepSyncConfig({ repoRoot: repoRootMeta?.value || null, db });
+  const mergedPm = members.some((m) => m.role === 'pm' && m.enabled && m.merged_governance);
+  const governanceMode = mergedPm ? 'merged_pm' : 'three_tier';
+  const topGovernanceRole = mergedPm ? 'pm' : 'lead';
+  const governanceNote = mergedPm
+    ? '当前项目未配置独立总负责人 (lead)，已自动开启「总控兼负责人」精简双层模式：pm 可直接调用 epic_manage(create/finalize_review)、decision_record(add/supersede) 与 task_arbitrate(resolve)，并直接向用户汇报与拍板。'
+    : null;
 
   return {
     utc_now: nowIso,
     template_id: templateId,
+    governance_mode: governanceMode,
+    top_governance_role: topGovernanceRole,
+    governance_note: governanceNote,
     templates: listTemplates(),
     dep_sync_config: depSyncConfig,
     counts,
@@ -1602,7 +1639,7 @@ export async function manageEpic({
   }
 
   if (action === 'create') {
-    assertRole(identity, ['lead'], 'epic_manage(create)');
+    assertLeadOrMergedPm(entry.db, identity, 'epic_manage(create)');
     if (!title || !goal || !archSpec) {
       throw new TeamHubError('INVALID_INPUT', 'create epic requires title, goal, and arch_spec.');
     }
@@ -1663,7 +1700,7 @@ export async function manageEpic({
   }
 
   // action === 'finalize_review'
-  assertRole(identity, ['lead'], 'epic_manage(finalize_review)');
+  assertLeadOrMergedPm(entry.db, identity, 'epic_manage(finalize_review)');
   if (!epicId || !['approve', 'reject'].includes(verdict)) {
     throw new TeamHubError(
       'INVALID_INPUT',
@@ -1873,7 +1910,7 @@ export async function recordDecision({
   }
 
   if (action === 'add') {
-    assertRole(identity, ['lead'], 'decision_record(add)');
+    assertLeadOrMergedPm(entry.db, identity, 'decision_record(add)');
     const validTypes = ['ARCHITECTURE', 'VETO', 'ARBITRATION', 'CONVENTION'];
     if (!title || !rationale || !validTypes.includes(decisionType)) {
       throw new TeamHubError(
@@ -1916,7 +1953,7 @@ export async function recordDecision({
   }
 
   // supersede
-  assertRole(identity, ['lead'], 'decision_record(supersede)');
+  assertLeadOrMergedPm(entry.db, identity, 'decision_record(supersede)');
   if (!decisionId) {
     throw new TeamHubError('INVALID_INPUT', 'decision_record(supersede) requires decision_id.');
   }
@@ -1925,7 +1962,11 @@ export async function recordDecision({
     if (!existing) throw new TeamHubError('NOT_FOUND', `Decision "${decisionId}" not found.`);
     db.prepare(
       `UPDATE decisions SET status = 'SUPERSEDED', superseded_reason = ?, updated_at = ? WHERE id = ?`
-    ).run(reason || 'Superseded by lead', nowIso, decisionId);
+    ).run(
+      reason || (identity.role === 'pm' ? 'Superseded by pm (merged governance)' : 'Superseded by lead'),
+      nowIso,
+      decisionId
+    );
     recordEvent(db, {
       epicId: existing.epic_id,
       actorRole: identity.role,
@@ -3087,8 +3128,8 @@ export async function arbitrateTask({
     return { identity, task: cancelled };
   }
 
-  // action === 'resolve' (`lead` only)
-  assertRole(identity, ['lead'], 'task_arbitrate(resolve)');
+  // action === 'resolve' (`lead`, or `pm` in 2-tier merged governance mode)
+  assertLeadOrMergedPm(entry.db, identity, 'task_arbitrate(resolve)');
   if (!ruling) {
     throw new TeamHubError('INVALID_INPUT', 'task_arbitrate(resolve) requires a binding ruling.');
   }
@@ -3257,12 +3298,26 @@ export async function notifyRole({
   assertAgySeoForeground(identity, 'notify_role', entry.db);
 
   const notification = runImmediateTransaction(entry.db, (db) => {
-    const targetManual = isRoleManualOnly(db, normalizedTarget);
+    const mergedPm = isMergedPmGovernance(db);
+    let effectiveTarget = normalizedTarget;
+    let reroutedFrom = null;
+    if (normalizedTarget === 'lead' && mergedPm) {
+      if (identity.role === 'pm') {
+        throw new TeamHubError(
+          'INVALID_INPUT',
+          '当前项目处于「总控兼负责人」精简双层模式（无独立 lead）。无需 notify_role("lead")，需要用户拍板时请直接调用 decision_record(action="ask_human")。'
+        );
+      }
+      effectiveTarget = 'pm';
+      reroutedFrom = 'lead';
+    }
+
+    const targetManual = isRoleManualOnly(db, effectiveTarget);
     if (targetManual && identity.isAutonomous) {
       throw new TeamHubError(
         'AGY_SEO_AUTONOMOUS_BLOCKED',
-        `HARD REDLINE: Cannot auto-wake manual_only role "${normalizedTarget}" during autonomous/overnight execution.`,
-        { target_role: normalizedTarget, execution_mode: identity.executionMode }
+        `HARD REDLINE: Cannot auto-wake manual_only role "${effectiveTarget}" during autonomous/overnight execution.`,
+        { target_role: effectiveTarget, execution_mode: identity.executionMode }
       );
     }
 
@@ -3278,15 +3333,15 @@ export async function notifyRole({
     }
 
     if (rotateSession === true) {
-      assertCanRotateRoleSession(db, normalizedTarget, {
+      assertCanRotateRoleSession(db, effectiveTarget, {
         taskId: taskId || null,
         requesterRole: identity.role,
       });
     }
 
     const members = listMemberProfilesFromDb(db);
-    const targetMember = members.find((m) => m.role === normalizedTarget) || null;
-    const targetLabel = targetMember?.label || getRoleMeta(normalizedTarget)?.label || normalizedTarget;
+    const targetMember = members.find((m) => m.role === effectiveTarget) || null;
+    const targetLabel = targetMember?.label || getRoleMeta(effectiveTarget)?.label || effectiveTarget;
     const deliveryMode = targetManual ? 'human_desktop_notify_only' : 'orca_auto_wake';
 
     const eventId = recordEvent(db, {
@@ -3297,7 +3352,8 @@ export async function notifyRole({
       eventType: 'ROLE_NOTIFY_REQUESTED',
       payload: {
         from_role: identity.role,
-        target_role: normalizedTarget,
+        target_role: effectiveTarget,
+        rerouted_from: reroutedFrom,
         target_label: targetLabel,
         message: cleanMsg,
         urgent: Boolean(urgent),
@@ -3312,7 +3368,8 @@ export async function notifyRole({
     return {
       event_id: eventId,
       from_role: identity.role,
-      target_role: normalizedTarget,
+      target_role: effectiveTarget,
+      rerouted_from: reroutedFrom,
       target_label: targetLabel,
       target_provisioned: Boolean(targetMember?.provisioned),
       target_worktree_path: targetMember?.worktree_path || null,
@@ -3751,6 +3808,9 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     project: board.project,
     utc_now: board.utc_now,
     template_id: board.template_id,
+    governance_mode: board.governance_mode || 'three_tier',
+    top_governance_role: board.top_governance_role || 'lead',
+    governance_note: board.governance_note || null,
     templates: board.templates,
     dep_sync_config: board.dep_sync_config,
     counts: board.counts,
@@ -3984,6 +4044,9 @@ export function compactTeamStatusForMcp(
     identity: status.identity,
     project: status.project,
     utc_now: status.utc_now,
+    governance_mode: status.governance_mode || 'three_tier',
+    top_governance_role: status.top_governance_role || 'lead',
+    ...(status.governance_note ? { governance_note: status.governance_note } : {}),
     ...(sharedDepsSummary ? { shared_deps: sharedDepsSummary } : {}),
     counts: status.counts,
     epics: [...activeEpics, ...closedEpics.slice(0, 3)],

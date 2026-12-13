@@ -634,6 +634,40 @@ export async function provisionGitTeamProject({
     members.push({ ...bound.member, reused: wt.reused, branch: wt.branch });
   }
 
+  // When the user explicitly chose a subset of template roles (e.g. unchecked `lead` to run
+  // 2-tier merged PM governance), mark unselected template roles in `removed_roles` so they
+  // don't reappear as unprovisioned ghost cards or block merged PM governance mode.
+  if (projectId && Array.isArray(roles) && roles.length > 0) {
+    const selectedSet = new Set(requestedRoleSpecs.map((s) => s.role));
+    const omittedTemplateRoles = tpl.roles
+      .map((r) => r.role)
+      .filter((r) => !selectedSet.has(r));
+    if (omittedTemplateRoles.length > 0) {
+      const entry = await getProjectDbById(projectId, { env, now: nowIso });
+      if (entry) {
+        runImmediateTransaction(entry.db, (db) => {
+          const row = db.prepare(`SELECT value FROM meta WHERE key = 'removed_roles'`).get();
+          let existing = [];
+          if (row?.value) {
+            try {
+              const parsed = JSON.parse(row.value);
+              if (Array.isArray(parsed)) existing = parsed;
+            } catch {
+              existing = [];
+            }
+          }
+          const merged = [...new Set([...existing, ...omittedTemplateRoles])].filter(
+            (r) => !selectedSet.has(r)
+          );
+          db.prepare(
+            `INSERT INTO meta (key, value, updated_at) VALUES ('removed_roles', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+          ).run(JSON.stringify(merged), nowIso);
+        });
+      }
+    }
+  }
+
   return {
     project_id: projectId,
     name: repoName,

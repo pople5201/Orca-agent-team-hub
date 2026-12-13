@@ -24,12 +24,14 @@ description: Team-Hub 多模型三层团队协作规约（总负责人 Lead / �
 | 层级 | 角色 Slug | 职责边界 | 严禁越权 |
 | :--- | :--- | :--- | :--- |
 | 总负责人 | `lead` | 与用户直接对齐目标、写 `arch_spec`、记录架构规范与 `VETO` 否决清单、裁决 `NEEDS_LEAD` 死锁单、终审整项 Epic 并向用户汇报 | 不得认领或编写常规业务工单 |
-| 总控 | `pm` | 拆解原子工单（含 `depends_on` 与 `file_scope`）、维护 `integration_branch`、验收代码与截图、执行合并、盯执行者进度并向 `lead` 汇报 | 不得伪装 `lead` 终审 Epic 或解封死锁单 |
+| 总控 | `pm` | 拆解原子工单（含 `depends_on` 与 `file_scope`）、维护 `integration_branch`、验收代码与截图、执行合并、盯执行者进度并向 `lead` 汇报；**精简双层模式下（项目中无独立 `lead` 成员时）自动兼任总负责人，可直接立项、记录架构/否决决策、裁决死锁与终审汇报** | 当项目存在独立 `lead` 时不得越权终审 Epic 或解封死锁单 |
 | 职能执行者 | 任意自定义或模板 Worker Slug | 认领自己职责工单、独立分支实现并提交验证证据；任意未曾认领过该单的独立执行者可执行只读 `cross_review` | 不得直接向 `main` 或 `integration_branch` 推送；不得审查自己曾认领过的工单 |
 
 ### 5 套默认项目模板（也可在面板中随时「+ 新增自定义角色」）
 1. **单网站构建（默认 `web_site`）**：`lead`（总负责人）、`pm`（总控）、`ui_design`（UI 审美创作）、`frontend`（前端构建）、`backend`（后端构建）、`seo_opt`（SEO 优化）、`docs_prep`（基础资料整理）、`ops_release`（发布运维）、`general_dev`（基础代码构建/机动杂务）。
-2. **轻量小工具开发（4 岗精简 `lite_tool`）**：`lead`（总负责人）、`pm`（总控）、`builder`（核心全栈开发）、`qa_review`（测试与只读审查）——适合自动对账、数据脚本、CLI、Bot 与轻量内部系统。
+2. **轻量小工具开发（3 岗精简 · 总控兼负责人 `lite_tool`）**：`pm`（总控兼负责人，单对话搞定立项/拆单/验收/终审）、`builder`（核心全栈开发）、`qa_review`（测试与只读审查）——适合自动对账、数据统计看板、脚本、CLI、Bot 与轻量内部工具。
+
+> **精简双层模式（`merged_pm`）**：无论是直接使用 `lite_tool`，还是在任意项目中删除/不勾选 `lead`，只要项目内没有启用中的 `lead` 成员，Team-Hub 会自动开启「总控兼负责人」模式——`pm` 自动继承 `epic_manage(create/finalize_review)`、`decision_record(add/supersede)` 与 `task_arbitrate(resolve)` 权限，单对话直接对接用户并管理执行者；一旦重新添加 `lead`，立即恢复严格三层分权。
 3. **软件 / 工具 / App 构建（`software_dev`）**：`lead`、`pm`、`core_be`、`client_fe`、`ui_design`、`qa_audit`、`ops_release`。
 4. **资料收集与深度调研（`research_intel`）**：`lead`、`pm`、`collector`（采集整理）、`fact_check`（交叉核验）、`analyst_writer`（洞察撰稿）。
 5. **内容创作与矩阵运营（`content_studio`）**：`lead`、`pm`、`topic_research`（选题策划）、`writer`（主笔创作）、`visual_design`（视觉排版）、`editor_publish`（校对发布）。
@@ -105,7 +107,7 @@ description: Team-Hub 多模型三层团队协作规约（总负责人 Lead / �
 | 工具名 | 适用角色 | 核心用途 |
 | :--- | :--- | :--- |
 | `team_status` | 全体 | 查看全局看板、成员角色配置、`shared_deps` 共享依赖、`my_active_tasks` 断线恢复、`my_member_notes` 持久记忆与超时回收 |
-| `epic_manage` | `lead` / `pm`(仅集成分支) | 立项、设置集成分支、列出 Epic、终审整项 Epic（`create` 自动触发唤醒 `pm`） |
+| `epic_manage` | `lead` / 精简模式 `pm` | 立项、设置集成分支、列出 Epic、终审整项 Epic（三层模式 `create` 自动唤醒 `pm`；无独立 `lead` 时 `pm` 可直接立项与终审） |
 | `decision_record` | `lead`(规范/否决) / `lead`&`pm`(请用户拍板) / 全体(读 & 成员记忆) | 记录/查询架构规范、历史 `VETO`、持久成员记忆卡（`set_member_note` / `list_members`）以及**请求业主拍板强提醒**（`action="ask_human"`） |
 | `task_create` | `pm` | 拆解原子工单至任意职能角色（含 `depends_on` 环检测、`file_scope` 与可选 `rotate_session=true` 跨阶段轮换；就绪单自动投递唯一主会话） |
 | `task_claim` | 任意执行者 | 原子抢单加 UTC 租约，记入 `task_claim_history` 并返回 `arch_spec`、`vetoes`、`member_notes`、`shared_deps` |

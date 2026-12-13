@@ -92,7 +92,7 @@ export const TOOLS = [
   {
     name: 'epic_manage',
     description:
-      'Manage Epics. `create` & `finalize_review` are LEAD-only; `set_integration_branch` is PM/LEAD; `list` is open to all roles.',
+      'Manage Epics. `create` & `finalize_review` are LEAD-only in 3-tier mode, and automatically open to PM in 2-tier merged governance mode (when no active `lead` member exists); `set_integration_branch` is PM/LEAD; `list` is open to all roles.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -125,7 +125,7 @@ export const TOOLS = [
   {
     name: 'decision_record',
     description:
-      'Manage architectural norms, historical VETO decisions, durable member memory cards, and urgent human decision prompts. `add`/`supersede` are LEAD-only; `ask_human` (LEAD/PM) pins a high-priority attention banner + desktop notification + status bar alert asking the human user to choose/approve; `set_member_note` updates durable per-role notes; `list`, `list_members` & `list_human_decisions` are open to all roles.',
+      'Manage architectural norms, historical VETO decisions, durable member memory cards, and urgent human decision prompts. `add`/`supersede` are LEAD-only in 3-tier mode (and open to PM in 2-tier merged mode when no `lead` exists); `ask_human` (LEAD/PM) pins a high-priority attention banner + desktop notification + status bar alert asking the human user to choose/approve; `set_member_note` updates durable per-role notes; `list`, `list_members` & `list_human_decisions` are open to all roles.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -340,7 +340,7 @@ export const TOOLS = [
   {
     name: 'task_arbitrate',
     description:
-      'Thread comments, escape hatches & deadlock arbitration. `comment`: append a handoff note to a task thread (supports expected_version CAS guard); `release`: Worker voluntarily releases its own IN_PROGRESS lease back to PENDING; `force_unlock`: PM/LEAD forcibly unlocks a stuck task (optionally reassign_role & reset_retries); `escalate`: PM or assigned worker -> NEEDS_LEAD; `resolve`: LEAD-only binding ruling; `cancel`: LEAD or PM cancels obsolete/duplicate task.',
+      'Thread comments, escape hatches & deadlock arbitration. `comment`: append a handoff note to a task thread (supports expected_version CAS guard); `release`: Worker voluntarily releases its own IN_PROGRESS lease back to PENDING; `force_unlock`: PM/LEAD forcibly unlocks a stuck task (optionally reassign_role & reset_retries); `escalate`: PM or assigned worker -> NEEDS_LEAD; `resolve`: LEAD-only binding ruling (or PM in 2-tier merged governance mode when no `lead` exists); `cancel`: LEAD or PM cancels obsolete/duplicate task.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
