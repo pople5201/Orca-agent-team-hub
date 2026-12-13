@@ -2,6 +2,12 @@
 
 All notable changes to **Team-Hub** are documented in this file.
 
+## [1.0.2] - 2026-12-13
+
+### New Project Template
+- **Lightweight Small-Tool Template (`lite_tool`, 4 roles)**: Added a lean 4-role template (`lead`, `pm`, `builder`, `qa_review`) purpose-built for automation scripts, reconciliation/data tools, CLIs, bots, and lightweight internal apps — eliminating unnecessary frontend/UI/SEO/ops roles while preserving independent testing and cross-model read-only code review.
+- **Web Board Provision Dialog Parity**: Aligned Web Board role checkboxes with `default_checked` metadata from `templates.js`.
+
 ## [1.0.1] - 2026-12-12
 
 ### Orca Community Plugins Marketplace

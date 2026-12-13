@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "team-hub",
   "name": "Team-Hub",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Multi-model 3-tier AI dev team orchestration ledger (Lead -> PM -> Workers) with SQLite WAL state machine, isolated Git Worktrees, Stdio MCP, sidebar panel, and a local Web Board.",
   "author": {
     "name": "pople5201",

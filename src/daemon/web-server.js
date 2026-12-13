@@ -782,7 +782,7 @@ const DASHBOARD_HTML = `<!doctype html>
             '<label class="muted">7. 选择要创建的职能工作区（建好后可单独改模型或新增自定义角色）：</label>' +
             '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">' +
               (tpl.roles || []).map(r =>
-                '<label style="display:flex;align-items:center;gap:6px" title="' + esc(r.description || '') + '"><input type="checkbox" class="prov-role" value="' + esc(r.role) + '" checked />' + esc(r.label) + '</label>'
+                '<label style="display:flex;align-items:center;gap:6px" title="' + esc(r.description || '') + '"><input type="checkbox" class="prov-role" value="' + esc(r.role) + '"' + (r.default_checked !== false ? ' checked' : '') + ' />' + esc(r.label) + '</label>'
               ).join('') +
             '</div>' +
             '<button id="provSubmitBtn" class="primary">一键初始化并进入看板</button>' +

@@ -1899,6 +1899,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
       assert.equal(catRes.status, 200);
       const catalog = await catRes.json();
       assert.ok(catalog.templates.some((t) => t.id === 'web_site' && t.roles.length === 9));
+      assert.ok(catalog.templates.some((t) => t.id === 'lite_tool' && t.roles.length === 4));
       assert.ok(catalog.templates.some((t) => t.id === 'research_intel'));
       assert.ok(catalog.templates.some((t) => t.id === 'content_studio'));
       assert.ok(catalog.templates.some((t) => t.id === 'software_dev'));
@@ -2270,6 +2271,96 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
       .run();
     const uiRow = entry.db.prepare(`SELECT label FROM member_profiles WHERE role = 'ui_design'`).get();
     assert.equal(uiRow.label, 'UI 审美创作');
+  });
+
+  test('provisions lite_tool 4-role template and enforces builder -> qa_review independent cross-review', async () => {
+    const base = makeTempDir('team-hub-lite-tool-');
+    const homeDir = path.join(base, 'hub-home');
+    const repoDir = path.join(base, 'reconcile-cli');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@team-hub.local'], { cwd: repoDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Reconcile Tool\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+    const env = { ...process.env, TEAM_HUB_HOME: homeDir };
+    delete env.TEAM_HUB_ROLE;
+
+    const prov = await provisionGitTeamProject({
+      repoPath: repoDir,
+      templateId: 'lite_tool',
+      defaultAgent: 'antigravity',
+      env,
+    });
+    assert.equal(prov.template_id, 'lite_tool');
+    assert.deepEqual(
+      prov.members.map((m) => m.role),
+      ['lead', 'pm', 'builder', 'qa_review']
+    );
+
+    const wtByRole = Object.fromEntries(prov.members.map((m) => [m.role, m.worktree_path]));
+    const { epic } = await manageEpic({
+      worktreePath: wtByRole.lead,
+      action: 'create',
+      title: 'Reconciliation Engine MVP',
+      goal: 'Parse statements and output matched/unmatched diff',
+      archSpec: 'Use integer cents to avoid float drift',
+      env,
+    });
+    const { task } = await createTask({
+      worktreePath: wtByRole.pm,
+      epicId: epic.id,
+      title: 'Implement statement parser & matcher',
+      description: 'Parse statements using integer cents and output matched/unmatched diff.',
+      assigneeRole: 'builder',
+      env,
+    });
+    assert.equal(task.requires_screenshot, false);
+
+    const claim = await claimTask({ worktreePath: wtByRole.builder, taskId: task.id, env });
+    fs.writeFileSync(path.join(wtByRole.builder, 'matcher.js'), 'export const match = () => true;\n');
+    execFileSync('git', ['add', '.'], { cwd: wtByRole.builder });
+    execFileSync('git', ['commit', '-m', 'feat: matcher'], { cwd: wtByRole.builder, stdio: 'ignore' });
+    const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtByRole.builder, encoding: 'utf8' }).trim();
+
+    await submitTask({
+      worktreePath: wtByRole.builder,
+      taskId: task.id,
+      leaseToken: claim.lease_token,
+      branchName: 'team/builder',
+      commitSha,
+      testSummary: '12 unit tests passed',
+      summary: 'Implemented integer-cent matcher',
+      env,
+    });
+
+    // Author self-review MUST be blocked
+    await assert.rejects(
+      () =>
+        reviewTask({
+          worktreePath: wtByRole.builder,
+          taskId: task.id,
+          mode: 'cross_review',
+          verdict: 'LGTM',
+          reviewNotes: 'self review attempt',
+          env,
+        }),
+      (err) => err?.code === 'SELF_REVIEW_FORBIDDEN'
+    );
+
+    // Independent qa_review cross-review succeeds
+    const xrev = await reviewTask({
+      worktreePath: wtByRole.qa_review,
+      taskId: task.id,
+      mode: 'cross_review',
+      verdict: 'LGTM',
+      reviewNotes: 'Verified integer-cent rounding and duplicate row handling.',
+      env,
+    });
+    assert.equal(xrev.task.cross_review_by, 'qa_review');
+    assert.equal(xrev.task.cross_review_verdict, 'LGTM');
   });
 });
 

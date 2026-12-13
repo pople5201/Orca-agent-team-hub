@@ -153,7 +153,7 @@ stateDiagram-v2
    - **社区插件市场直接搜索**：在插件列表中搜索 **`Team-Hub`**（上架页：[orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)），点击 **审核并安装**；
    - **或通过 Git URL 立即安装**：点击右上角 **`+ 添加插件` → `从 Git URL…`**，粘贴：
      ```text
-     https://github.com/pople5201/Orca-agent-team-hub#v1.0.1
+     https://github.com/pople5201/Orca-agent-team-hub#v1.0.2
      ```
 2. 确认权限后启用，插件激活时会自动生成便携 `~/.team-hub/mcp-entry.mjs`、同步 `SKILL.md` 并启动 `http://127.0.0.1:3888` 本地全屏看板。
 3. 在 Orca 左侧栏打开 **Team-Hub**，点击 **`+ 建项目`** 选择任意本地 Git 仓库和模板，即可一键拉起整套多角色 Worktree 团队！
@@ -211,14 +211,15 @@ cd Orca-agent-team-hub
 
 ## 🧩 内置模板与 11 个 MCP 工具
 
-### 4 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
+### 5 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
 
 | 模板 ID | 适用场景 | 预置职能角色 |
 | :--- | :--- | :--- |
-| `web_site`（默认） | 完整网站 / 全栈 SaaS | `lead`, `pm`, `ui_design`, `frontend`, `backend`, `seo_opt`, `docs_prep`, `ops_release`, `general_dev` |
-| `software_dev` | 客户端 / 工具 / App | `lead`, `pm`, `core_be`, `client_fe`, `ui_design`, `qa_audit`, `ops_release` |
-| `research_intel` | 深度调研 / 竞品情报 | `lead`, `pm`, `collector`, `fact_check`, `analyst_writer` |
-| `content_studio` | 内容矩阵 / 专栏创作 | `lead`, `pm`, `topic_research`, `writer`, `visual_design`, `editor_publish` |
+| `web_site`（默认） | 完整网站 / 全栈 SaaS（9 岗） | `lead`, `pm`, `ui_design`, `frontend`, `backend`, `seo_opt`, `docs_prep`, `ops_release`, `general_dev` |
+| `lite_tool` | **轻量小工具 / 自动对账 / 脚本 / CLI / Bot（4 岗精简）** | `lead`, `pm`, `builder`, `qa_review` |
+| `software_dev` | 客户端 / 中大型软件 / App（7 岗） | `lead`, `pm`, `core_be`, `client_fe`, `ui_design`, `qa_audit`, `ops_release` |
+| `research_intel` | 深度调研 / 竞品情报（5 岗） | `lead`, `pm`, `collector`, `fact_check`, `analyst_writer` |
+| `content_studio` | 内容矩阵 / 专栏创作（6 岗） | `lead`, `pm`, `topic_research`, `writer`, `visual_design`, `editor_publish` |
 
 ### 11 个 Stdio MCP 工具（强鉴权 + 零 stdout 污染）
 

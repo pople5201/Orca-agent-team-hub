@@ -27,12 +27,13 @@ description: Team-Hub 多模型三层团队协作规约（总负责人 Lead / �
 | 总控 | `pm` | 拆解原子工单（含 `depends_on` 与 `file_scope`）、维护 `integration_branch`、验收代码与截图、执行合并、盯执行者进度并向 `lead` 汇报 | 不得伪装 `lead` 终审 Epic 或解封死锁单 |
 | 职能执行者 | 任意自定义或模板 Worker Slug | 认领自己职责工单、独立分支实现并提交验证证据；任意未曾认领过该单的独立执行者可执行只读 `cross_review` | 不得直接向 `main` 或 `integration_branch` 推送；不得审查自己曾认领过的工单 |
 
-### 4 套默认项目模板（也可在面板中随时「+ 新增自定义角色」）
+### 5 套默认项目模板（也可在面板中随时「+ 新增自定义角色」）
 1. **单网站构建（默认 `web_site`）**：`lead`（总负责人）、`pm`（总控）、`ui_design`（UI 审美创作）、`frontend`（前端构建）、`backend`（后端构建）、`seo_opt`（SEO 优化）、`docs_prep`（基础资料整理）、`ops_release`（发布运维）、`general_dev`（基础代码构建/机动杂务）。
-2. **软件 / 工具 / App 构建（`software_dev`）**：`lead`、`pm`、`core_be`、`client_fe`、`ui_design`、`qa_audit`、`ops_release`。
-3. **资料收集与深度调研（`research_intel`）**：`lead`、`pm`、`collector`（采集整理）、`fact_check`（交叉核验）、`analyst_writer`（洞察撰稿）。
-4. **内容创作与矩阵运营（`content_studio`）**：`lead`、`pm`、`topic_research`（选题策划）、`writer`（主笔创作）、`visual_design`（视觉排版）、`editor_publish`（校对发布）。
-5. **兼容旧版 6 岗（`legacy_4w`）**：`lead`、`pm`、`claude_ui`、`codex_be`、`grok_core`、`agy_seo`。
+2. **轻量小工具开发（4 岗精简 `lite_tool`）**：`lead`（总负责人）、`pm`（总控）、`builder`（核心全栈开发）、`qa_review`（测试与只读审查）——适合自动对账、数据脚本、CLI、Bot 与轻量内部系统。
+3. **软件 / 工具 / App 构建（`software_dev`）**：`lead`、`pm`、`core_be`、`client_fe`、`ui_design`、`qa_audit`、`ops_release`。
+4. **资料收集与深度调研（`research_intel`）**：`lead`、`pm`、`collector`（采集整理）、`fact_check`（交叉核验）、`analyst_writer`（洞察撰稿）。
+5. **内容创作与矩阵运营（`content_studio`）**：`lead`、`pm`、`topic_research`（选题策划）、`writer`（主笔创作）、`visual_design`（视觉排版）、`editor_publish`（校对发布）。
+6. **兼容旧版 6 岗（`legacy_4w`）**：`lead`、`pm`、`claude_ui`、`codex_be`、`grok_core`、`agy_seo`。
 
 > **人工前台红线**：`agy_seo` 以及面板中勾选了 `manual_only`（仅人工前台）的角色，**强制锁定 `auto_dispatch=false`**，认领/提交/留言必须传入 `execution_mode="interactive"`，代码级与数据库级永久屏蔽夜间自动循环。
 

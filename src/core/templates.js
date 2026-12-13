@@ -47,7 +47,7 @@ export const FALLBACK_MODELS_BY_AGENT = Object.freeze({
 });
 
 /**
- * 4 Practical Project Archetype Templates (+ legacy_4w compatibility preset).
+ * 5 Practical Project Archetype Templates (+ legacy_4w compatibility preset).
  * Every template keeps the strict 3-tier reporting chain:
  *   Human <-> lead (总负责人) <-> pm (总控) <-> execution workers
  */
@@ -134,6 +134,50 @@ export const PROJECT_TEMPLATES = Object.freeze({
         tier: 'worker',
         label: '基础代码构建（机动杂务）',
         description: '项目脚手架、小工具脚本、杂项修补、批量替换与通用代码杂务。',
+        requires_screenshot: false,
+        manual_only: false,
+        default_checked: true,
+      },
+    ],
+  },
+
+  lite_tool: {
+    id: 'lite_tool',
+    name: '轻量小工具开发（4 岗精简）',
+    description: '自动化脚本、对账/数据处理工具、CLI、Bot 或轻量内部系统：4 岗极简协作，保留独立测试与跨模型只读审查，拒绝冗余岗位。',
+    roles: [
+      {
+        role: 'lead',
+        tier: 'lead',
+        label: '总负责人',
+        description: '与你直接沟通定核心目标、业务规则与边界红线、裁决死锁、终审并向你汇报。',
+        requires_screenshot: false,
+        manual_only: false,
+        default_checked: true,
+      },
+      {
+        role: 'pm',
+        tier: 'pm',
+        label: '总控',
+        description: '精简拆单排依赖、管集成分支、验收代码与测试结果并合并、向总负责人汇报。',
+        requires_screenshot: false,
+        manual_only: false,
+        default_checked: true,
+      },
+      {
+        role: 'builder',
+        tier: 'worker',
+        label: '核心全栈开发',
+        description: '端到端承接核心业务/对账逻辑、数据解析、接口联调、轻量界面与运行脚本开发。',
+        requires_screenshot: false,
+        manual_only: false,
+        default_checked: true,
+      },
+      {
+        role: 'qa_review',
+        tier: 'worker',
+        label: '测试与只读审查',
+        description: '编写单测与边界/精度/幂等性回归用例，并对核心开发工单执行独立只读代码审查。',
         requires_screenshot: false,
         manual_only: false,
         default_checked: true,
