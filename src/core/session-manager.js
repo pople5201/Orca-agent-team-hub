@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { deleteAntigravityConversationViaCli } from './catalog.js';
-import { getOrcaAgentSessionDbPath } from './context-monitor.js';
+import { canonicalChatId, getOrcaAgentSessionDbPath, hydrateOrcaSessionRow } from './context-monitor.js';
 import { getProjectDbById, listRegisteredProjects, readRegistry } from './db.js';
 
 /**
@@ -28,15 +28,6 @@ function canonSafe(p) {
     return fs.realpathSync(p);
   } catch {
     return path.resolve(p);
-  }
-}
-
-function parseJsonSafe(raw, fallback = null) {
-  if (!raw || typeof raw !== 'string') return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
   }
 }
 
@@ -279,7 +270,7 @@ async function collectTeamHubSessionBindings(env = process.env) {
           roleByWorktreeCanon.set(canonSafe(r.worktree_path), info);
         }
         if (r.orca_chat_session_id) {
-          primaryBySessionId.set(r.orca_chat_session_id, {
+          primaryBySessionId.set(canonicalChatId(r.orca_chat_session_id), {
             ...info,
             last_used_at: r.orca_chat_last_used_at || null,
           });
@@ -350,6 +341,7 @@ export async function listManagedOrcaSessions({
            FROM agent_session_records r
            LEFT JOIN agent_session_tabs t ON t.session_id = r.session_id
            LEFT JOIN journal_chat_state j ON j.session_id = r.session_id
+           GROUP BY r.session_id
            ORDER BY COALESCE(j.last_activity_at, CAST(json_extract(r.record_json, '$.updatedAt') AS INTEGER), 0) DESC`
         )
         .all();
@@ -382,27 +374,17 @@ export async function listManagedOrcaSessions({
   };
 
   for (const row of rows) {
-    const rec = parseJsonSafe(row.record_json, {}) || {};
-    const provider = String(rec.provider || 'unknown').trim().toLowerCase();
-    const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
-    const lastHandle = chain.length > 0 ? chain[chain.length - 1]?.handle || {} : {};
-    const nativeId =
-      row.adopted_native_id ||
-      lastHandle.nativeId ||
-      lastHandle.sessionId ||
-      lastHandle.threadId ||
-      null;
-    const workspaceId = rec?.location?.workspaceId || '';
-    const workspacePath =
-      typeof workspaceId === 'string' && workspaceId.includes('::')
-        ? workspaceId.slice(workspaceId.indexOf('::') + 2)
-        : '';
+    const rec = hydrateOrcaSessionRow(row);
+    const provider = rec.provider || 'unknown';
+    const nativeId = rec.adopted_native_id;
+    const workspaceId = rec.workspace_id;
+    const workspacePath = rec.workspace_path;
     const workspaceCanon = workspacePath ? canonSafe(workspacePath) : '';
     const roleBinding = workspaceCanon ? roleByWorktreeCanon.get(workspaceCanon) || null : null;
     const primaryBinding = primaryBySessionId.get(row.session_id) || null;
     const isPrimary = Boolean(primaryBinding);
     const tabOpen = Boolean(row.tab_id);
-    const accountHome = rec?.accountHome?.path || rec?.launchedAccount?.accountHome?.path || null;
+    const accountHome = rec.account_home;
 
     const backing = resolveSessionDiskBacking(
       { provider, nativeId, accountHome },
@@ -425,7 +407,7 @@ export async function listManagedOrcaSessions({
         SUPPORTED_CLEAN_PROVIDERS.has(provider)
     );
 
-    const updatedMs = Number(row.last_activity_at || rec.updatedAt || rec.createdAt || 0);
+    const updatedMs = rec.last_activity_at_ms || 0;
 
     if (tabOpen) totals.open_count += 1;
     else totals.closed_count += 1;
@@ -451,10 +433,10 @@ export async function listManagedOrcaSessions({
       short_id: String(row.session_id).slice(0, 8),
       native_id: nativeId ? String(nativeId) : null,
       provider,
-      model: rec?.options?.model ? String(rec.options.model) : '',
-      title: rec.conversationName
-        ? String(rec.conversationName)
-        : roleBinding?.label || path.basename(workspacePath || '') || String(row.session_id).slice(0, 8),
+      model: rec.model,
+      effort: rec.effort,
+      staged_target: rec.staged_target,
+      title: rec.title || roleBinding?.label || path.basename(workspacePath || '') || String(row.session_id).slice(0, 8),
       workspace_path: workspacePath || null,
       workspace_name: path.basename(workspacePath || '') || workspaceId || '默认空间',
       project_id: primaryBinding?.project_id || roleBinding?.project_id || null,
@@ -513,7 +495,7 @@ export async function permanentlyDeleteClosedSession({
   env = process.env,
   deleteAntigravityFn = deleteAntigravityConversationViaCli,
 } = {}) {
-  const cleanSid = String(sessionId || '').trim();
+  const cleanSid = canonicalChatId(sessionId);
   if (!cleanSid) {
     throw new Error('sessionId is required.');
   }
@@ -561,17 +543,7 @@ export async function permanentlyDeleteClosedSession({
     throw new Error('安全保护：该对话窗口当前仍处于打开状态，请先在 Orca 侧边栏关闭该窗口后再彻底删除。');
   }
 
-  const rec = parseJsonSafe(row.record_json, {}) || {};
-  const provider = String(rec.provider || '').trim().toLowerCase();
-  const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
-  const lastHandle = chain.length > 0 ? chain[chain.length - 1]?.handle || {} : {};
-  const nativeId =
-    row.adopted_native_id ||
-    lastHandle.nativeId ||
-    lastHandle.sessionId ||
-    lastHandle.threadId ||
-    null;
-  const accountHome = rec?.accountHome?.path || rec?.launchedAccount?.accountHome?.path || null;
+  const { provider, adopted_native_id: nativeId, account_home: accountHome } = hydrateOrcaSessionRow(row);
 
   if (!SUPPORTED_CLEAN_PROVIDERS.has(provider)) {
     throw new Error(`暂不支持自动彻底删除 "${provider || 'unknown'}" 类型的底层文件。`);

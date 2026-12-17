@@ -1460,8 +1460,13 @@
                   ? (m.heartbeat ? m.heartbeat.status : '就绪')
                   : (m.worktree_missing ? '工作区已删' : '未建工作区');
             const statusClass = (m.worktree_missing || anomaly) ? 'pill danger' : (m.live_state === 'working' ? 'pill accent' : 'pill');
-            const showLiveDiff = Boolean(m.live_agent && m.live_agent !== (m.preferred_agent || 'antigravity'));
             const pInfo = m.primary_session_info || null;
+            const current = !isWebEgo && pInfo?.tab_open && ['orca', 'live'].includes(pInfo.source) ? pInfo : null;
+            const pending = current?.staged_target;
+            const agentLabel = current?.provider || m.preferred_agent || 'antigravity';
+            const modelLabel = current ? current.model : m.preferred_model;
+            const effortLabel = current ? current.effort : m.preferred_effort;
+            const preset = [m.preferred_agent, m.preferred_model, m.preferred_effort].filter(Boolean).join(' · ');
             const openTabs = Array.isArray(m.open_workspace_sessions) ? m.open_workspace_sessions : [];
             const hasOtherOpenTab = Boolean((!pInfo || pInfo.tab_closed) && openTabs.length > 0);
             const trulyClosedNoOpenTab = Boolean(pInfo && pInfo.tab_closed && openTabs.length === 0);
@@ -1575,11 +1580,18 @@
               (m.needs_human_session_bind
                 ? '<div class="inline-alert">🔒 <strong>已阻止自动新开</strong>：队列暂存 ' + esc(queuedCount) + ' 条消息等待承接，请先绑定左侧对话或手动打开新对话。</div>'
                 : '') +
-              (!isWebEgo && !hasOtherOpenTab && isGov && pInfo && pInfo.tab_open && drift.drifted
-                ? '<div class="inline-alert warn">⚠️ <strong>模型或 MCP 已更新</strong>（' + esc((drift.reasons || []).join('；')) + '），当前对话仍沿用旧工具；如需生效，方便时手动重开再点「一键绑定左侧对话」。</div>'
-                : (!isWebEgo && !hasOtherOpenTab && !isGov && pInfo && pInfo.tab_open && drift.drifted
-                  ? '<div class="muted">ℹ️ 配置/MCP 已更新，空闲后下次派单将自动平滑重建唯一主会话（保留记忆卡）。</div>'
-                  : ''));
+              (pending
+                ? '<div class="inline-alert warn">待切换至 <strong>' + esc([pending.agent, pending.model, pending.effort].filter(Boolean).join(' · ')) +
+                  '</strong>。请在 Orca 原对话中完成或取消切换，期间派单保留在队列中。</div>'
+                : '') +
+              (current && !pending && queuedCount > 0 && ['waiting', 'blocked'].includes(m.primary_live_state)
+                ? '<div class="muted">主会话等待人工处理，后续派单已排队。</div>' : '') +
+              (!isWebEgo && pInfo?.tab_open && drift.model_drifted
+                ? '<div class="inline-alert warn">预设与当前对话不同。' +
+                  (isGov ? '可直接在原对话里切换，无需重新绑定。' : '可以在原对话内切换。若仍未应用，下一次允许轮换时将按预设新建对话。') + '</div>'
+                : '') +
+              (!isWebEgo && pInfo?.tab_open && drift.mcp_drifted
+                ? '<div class="muted">Team-Hub 工具有更新，请检查是否需要重载 MCP。</div>' : '');
 
             // Inline transcript preview drawer for ANY open or closed session
             const hp = ui.historyPreview && ui.historyPreview.role === m.role ? ui.historyPreview : null;
@@ -1617,12 +1629,14 @@
                   '<div class="row" style="gap:4px;flex-shrink:0">' +
                     (s.is_primary ? '<span class="pill accent">当前主会话</span>' : '') +
                     (s.tab_open
-                      ? '<span class="pill accent">' + esc({ working: '执行中', done: '左侧打开中' }[s.state] || '左侧打开中') + '</span>'
+                      ? '<span class="pill accent">' + esc({ working: '执行中', waiting: '等待回复', blocked: '等待确认', done: '空闲' }[s.state] || '已打开') + '</span>'
                       : '<span class="pill warn">已关闭</span>') +
                   '</div>' +
                 '</div>' +
                 '<div class="muted">' +
                   esc(s.provider) + (s.model ? ' / ' + esc(s.model) : '') +
+                  (s.effort ? ' · ' + esc(s.effort) : '') +
+                  (s.staged_target ? ' · 待切换至 ' + esc([s.staged_target.agent, s.staged_target.model, s.staged_target.effort].filter(Boolean).join(' / ')) : '') +
                   ' · ' + esc(fmtRelTime(s.updated_at)) +
                   (s.current_k !== null && s.current_k !== undefined ? ' · ' + esc(s.current_k) + 'K' : '') +
                   (s.disk_bytes > 0 ? ' · ' + esc(fmtBytes(s.disk_bytes)) : '') +
@@ -1684,12 +1698,10 @@
                       (isWebEgo ? '切回 Orca 对话' : '🌐 切到网页备用') +
                     '</button>'
                   : '') +
-                (m.live_agent
-                  ? '<span class="pill accent">● 实测: ' + esc(m.live_agent) + '</span>'
-                  : '') +
-                '<span class="pill">' + (showLiveDiff ? '预设: ' : '') + esc(m.preferred_agent || 'antigravity') + '</span>' +
-                (m.preferred_model ? '<span class="pill mono">' + esc(m.preferred_model) + '</span>' : '') +
-                (m.preferred_effort ? '<span class="pill">思考:' + esc(m.preferred_effort) + '</span>' : '') +
+                '<span class="pill' + (current ? ' accent' : '') + '" title="新建对话预设 · ' + esc(preset) + '">' +
+                  (current ? '当前 ' : '预设 ') + esc(agentLabel) + '</span>' +
+                (modelLabel ? '<span class="pill mono">' + esc(modelLabel) + '</span>' : '') +
+                (effortLabel ? '<span class="pill">思考 ' + esc(effortLabel) + '</span>' : '') +
                 (m.notes ? '<span class="pill">有记忆</span>' : '') +
               '</div>' +
               sessionStripHtml +
@@ -1721,7 +1733,7 @@
                       '</div>' +
                     '</div>' +
                     '<div class="grid2">' +
-                      '<div class="field"><span class="muted">Agent（不限厂商）</span>' +
+                      '<div class="field"><span class="muted">新建对话的 Agent 预设</span>' +
                         '<select id="mAgent-' + esc(m.role) + '" data-role-agent="' + esc(m.role) + '">' + buildAgentOptions(m.preferred_agent || 'antigravity') + '</select>' +
                       '</div>' +
                       '<div class="field"><span class="muted">思考强度</span>' +

@@ -2,6 +2,13 @@
 
 All notable changes to **Team-Hub** are documented in this file.
 
+## [Unreleased]
+
+### Orca chat continuity
+- Follow the bound chat ID across in-place agent, model and effort changes in the sidebar, Web Board and MCP. Keep launch presets separate and avoid rotating a worker for a change already applied inside Orca.
+- Hold queued deliveries while a switch is pending or the primary chat is waiting for human input. Keep the original binding when an open chat briefly rejects mail during handover.
+- Deduplicate chats across panes, exclude terminal IDs from chat selection, and ignore stale native handles and pre-switch quota errors. Older Team-Hub databases gain an optional launch preset snapshot on first use.
+
 ## [1.0.3] - 2026-12-13
 
 ### 2-Tier Merged PM Governance (`merged_pm`)

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { canonicalChatId } from './context-monitor.js';
 import { EFFORT_LEVELS, FALLBACK_MODELS_BY_AGENT, listTemplates } from './templates.js';
 
 const __catalogFilename = fileURLToPath(import.meta.url);
@@ -43,6 +44,7 @@ let cachedAtMs = 0;
 let inFlightDiscovery = null;
 
 export function findOrcaBin() {
+  if (process.env.ORCA_CLI_COMMAND) return process.env.ORCA_CLI_COMMAND;
   for (const candidate of ORCA_CANDIDATE_BINS) {
     if (candidate === 'orca') return 'orca';
     try {
@@ -297,6 +299,10 @@ export function extractChatSessionId(receipt) {
 
   // Prefer explicit UUID `sessionId` BEFORE `handle` (Orca returns handle="structured-agent-session-<uuid>")
   const candidates = [
+    outcome?.orcaSessionId,
+    receipt?.result?.orcaSessionId,
+    receipt?.result?.launch?.orcaSessionId,
+    receipt?.orcaSessionId,
     outcome?.sessionId,
     receipt?.result?.chatSessionId,
     receipt?.result?.sessionId,
@@ -357,7 +363,7 @@ export async function closeIdleDefaultTerminals({ worktreePath, env = process.en
 }
 
 export async function renameOrcaChat({ sessionId, name, env = process.env } = {}) {
-  const cleanId = String(sessionId || '').trim();
+  const cleanId = canonicalChatId(sessionId);
   const cleanName = String(name || '').trim();
   if (!cleanId || !cleanName) return false;
   const orcaBin = findOrcaBin();
@@ -445,6 +451,22 @@ export function buildCleanOrchestrationEnv(env = process.env) {
   return next;
 }
 
+// Recent Orca versions also give terminals a stable orcaSessionId. They are
+// not chat mailboxes. A chat can appear in multiple panes under the same ID.
+export function normalizeLiveChats(agents) {
+  const byId = new Map();
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!a || (a.kind && a.kind !== 'chat' && a.kind !== 'structured')) continue;
+    const sid = canonicalChatId(a.orcaSessionId);
+    if (!sid) continue;
+    const prev = byId.get(sid);
+    if (!prev || Number(a.updatedAt || 0) > Number(prev.updatedAt || 0)) {
+      byId.set(sid, { ...a, orcaSessionId: sid });
+    }
+  }
+  return [...byId.values()];
+}
+
 export async function listLiveOrcaAgentsViaCli({ env = process.env } = {}) {
   const orcaBin = findOrcaBin();
   try {
@@ -453,7 +475,7 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env } = {}) {
       env: buildCleanOrchestrationEnv(env),
     });
     const parsed = JSON.parse(stdout.trim());
-    return Array.isArray(parsed?.result?.agents) ? parsed.result.agents : [];
+    return normalizeLiveChats(parsed?.result?.agents);
   } catch {
     return [];
   }
@@ -468,7 +490,7 @@ export async function readOrcaSessionHistoryViaCli({
   limit = 10,
   env = process.env,
 } = {}) {
-  const cleanId = String(sessionId || '').trim();
+  const cleanId = canonicalChatId(sessionId);
   if (!cleanId) return { ok: false, entries: [], reason: 'missing_session_id' };
   const boundedLimit = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
   const orcaBin = findOrcaBin();
@@ -545,7 +567,7 @@ export async function sendMessageToOrcaChat({
   type = 'handoff',
   env = process.env,
 } = {}) {
-  const cleanId = String(sessionId || '').trim();
+  const cleanId = canonicalChatId(sessionId);
   const cleanBody = String(body || '').trim();
   if (!cleanId || !cleanBody) {
     return {

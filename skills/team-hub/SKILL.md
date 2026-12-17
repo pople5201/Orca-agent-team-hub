@@ -123,6 +123,7 @@ description: Team-Hub 多模型三层团队协作规约（总负责人 Lead / �
 ## 五、单主会话复用与治理层开窗硬锁铁律
 
 1. **一岗一主会话、长期复用、并发排队合并**：
+   - Orca 在同一对话内切换 Agent、模型或思考强度时，按原主会话 ID 继续协作。以 `team_status` 精简成员中的 `agent` 或完整状态的 `session_runtime` 为准，`preferred_*` 是新建对话预设。出现 `staged_target` 表示切换尚未完成，等待用户完成或取消选择，禁止另开会话或重复派单。
    - 每个角色仅绑定唯一一条 `orca_chat_session_id`，所有派单、送审、跨审、返工、提醒一律通过 `orca orchestration send --from team_hub --to orca_session_id:<id>` 单向投递到原主会话。
    - **严禁调用 `orca orchestration reply/send` 回复 `team_hub`**：`team_hub` 是系统单向派发标识，不是可回复的 Orca 邮箱；所有认领、心跳、提交、验收与通知下游请一律通过 `team-hub` MCP 工具完成。
    - 目标角色主会话正在 `working` 时，新到达事件自动写入 SQLite `pending_deliveries` 队列按角色合并去重，待 `done` 后打包一次性投递，绝不另开第二条会话引发同 worktree Git 冲突。

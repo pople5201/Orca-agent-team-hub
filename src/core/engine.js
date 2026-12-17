@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { GOVERNANCE_ROLES, isGovernanceRole } from './context-monitor.js';
+import {
+  canonicalChatId,
+  GOVERNANCE_ROLES,
+  isGovernanceRole,
+  lookupOrcaSessionRecordsBatch,
+  resolvePrimaryRuntime,
+} from './context-monitor.js';
 import {
   getProjectDbById,
   getProjectDbForWorktree,
@@ -793,11 +799,29 @@ export function touchPrimarySessionUsed(db, role, { sessionId = null, nowIso = u
   if (!normRole) return;
   db.prepare(
     `UPDATE member_profiles
-     SET orca_chat_session_id = COALESCE(?, orca_chat_session_id),
-         orca_chat_last_used_at = ?,
-         updated_at = ?
-     WHERE role = ?`
-  ).run(sessionId || null, nowIso, nowIso, normRole);
+     SET orca_chat_last_used_at = ?, updated_at = ?
+     WHERE role = ? AND (? IS NULL OR orca_chat_session_id = ?)`
+  ).run(nowIso, nowIso, normRole, sessionId || null, sessionId || null);
+}
+
+// Remember when a pending panel preset took effect in the existing chat. Otherwise a
+// later manual switch could reactivate that old request and rotate a worker again.
+export function acknowledgeAppliedPreset(db, member, runtime) {
+  if (!runtime || runtime.source !== 'orca' || runtime.staged_target ||
+      runtime.agent !== member.preferred_agent ||
+      (member.preferred_model && runtime.model !== member.preferred_model) ||
+      (member.preferred_effort && runtime.effort !== member.preferred_effort)) return;
+  const preset = JSON.stringify({
+    agent: member.preferred_agent, model: member.preferred_model, effort: member.preferred_effort,
+  });
+  if (member.session_bound_preset === preset) return;
+  // An intervening edit or rebind must win over this observation.
+  runImmediateTransaction(db, (tx) => tx.prepare(
+    `UPDATE member_profiles SET session_bound_preset = ?
+     WHERE role = ? AND orca_chat_session_id = ? AND session_bound_preset = ?
+       AND preferred_agent = ? AND preferred_model = ? AND preferred_effort = ?`
+  ).run(preset, member.role, member.orca_chat_session_id, member.session_bound_preset,
+    member.preferred_agent, member.preferred_model, member.preferred_effort));
 }
 
 export function getPendingDeliverySummaryByRole(db) {
@@ -1070,12 +1094,13 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
       preferred_surface: prof?.preferred_surface || 'chat',
       worktree_path: wtExists ? storedWtPath : hbWtPath,
       orca_workspace_id: wtExists ? prof?.orca_workspace_id || null : null,
-      orca_chat_session_id: wtExists ? prof?.orca_chat_session_id || null : null,
+      orca_chat_session_id: wtExists ? canonicalChatId(prof?.orca_chat_session_id) || null : null,
       orca_chat_last_used_at: wtExists ? prof?.orca_chat_last_used_at || null : null,
       session_bound_agent: prof?.session_bound_agent || '',
       session_bound_model: prof?.session_bound_model || '',
       session_bound_effort: prof?.session_bound_effort || '',
       session_bound_mcp_mtime: Number(prof?.session_bound_mcp_mtime || 0),
+      session_bound_preset: prof?.session_bound_preset || '',
       chat_channel: prof?.chat_channel === 'web_ego' ? 'web_ego' : 'orca',
       web_chat_url: prof?.web_chat_url || '',
       pending_delivery_count: pendingInfo ? pendingInfo.count : 0,
@@ -1497,6 +1522,16 @@ export function buildBoardSnapshot(
   };
 }
 
+// Only read Orca for status requests. Identity and permissions always come from the ledger.
+function attachSessionRuntimes(members, env) {
+  const records = lookupOrcaSessionRecordsBatch(members.map((m) => m.orca_chat_session_id), { env });
+  for (const member of members) {
+    if (!member.orca_chat_session_id || member.chat_channel === 'web_ego') continue;
+    member.session_runtime = resolvePrimaryRuntime(member, records.get(member.orca_chat_session_id));
+  }
+  return members;
+}
+
 /**
  * Tool 1: `team_status` (also used by daemon & Orca plugin via `getProjectBoardById`)
  */
@@ -1532,6 +1567,7 @@ export async function getTeamStatus({
     reclaimed,
     viewerRole: identity.role,
   });
+  attachSessionRuntimes(board.members, env);
 
   const sharedDeps = describeWorktreeSharedDeps({
     repoRoot: entry.location.repoRoot,
@@ -1839,7 +1875,7 @@ export async function recordDecision({
   }
 
   if (action === 'list_members') {
-    return { identity, members: listMemberProfilesFromDb(entry.db) };
+    return { identity, members: attachSessionRuntimes(listMemberProfilesFromDb(entry.db), env) };
   }
 
   if (action === 'set_member_note') {
@@ -3969,9 +4005,13 @@ export function compactTeamStatusForMcp(
     const out = {
       role: m.role,
       label: m.label,
-      agent: m.preferred_agent,
+      agent: m.session_runtime?.agent || m.preferred_agent,
     };
-    if (m.preferred_model) out.model = m.preferred_model;
+    const model = m.session_runtime?.model ?? m.preferred_model;
+    const effort = m.session_runtime?.effort ?? m.preferred_effort;
+    if (model) out.model = model;
+    if (effort) out.effort = effort;
+    if (m.session_runtime?.staged_target) out.staged_target = m.session_runtime.staged_target;
     if (m.manual_only) out.manual_only = true;
     if (Number(m.pending_delivery_count || 0) > 0) out.pending = Number(m.pending_delivery_count);
     if (m.heartbeat) {

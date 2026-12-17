@@ -59,6 +59,12 @@ Zero-build, dark Obsidian Glass local dashboard auto-hosted at `http://127.0.0.1
   <img src="docs/assets/web-board-demo.png" alt="Team-Hub Web Dashboard Preview" width="100%" />
 </div>
 
+### Switching agents in the same Orca chat
+
+When Orca keeps the chat ID, you can switch the agent, model or reasoning effort without rebinding. The sidebar and Web Board show the current selection. Hover over the agent label to see the launch preset. Complete or cancel a pending switch in Orca. Deliveries stay queued during that transition and while the primary chat waits for human input. Bind a new chat explicitly if you want to replace the primary.
+
+Compact `team_status` reports the current `agent`, `model` and `effort`. Full status and `decision_record(action="list_members")` expose `session_runtime`, with a separate `staged_target` for pending changes. The `preferred_*` fields remain launch presets. If session metadata is unavailable, Team-Hub falls back to the binding snapshot or preset.
+
 ---
 
 ## 🔥 What Problems Does It Solve?

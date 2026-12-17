@@ -15,6 +15,7 @@ import {
 import { loadDepSyncConfig, syncWorktreeDependencies } from './deps.js';
 import { getRoleMeta, getRoleTier, normalizeRole } from './identity.js';
 import { EFFORT_LEVELS, getTemplate } from './templates.js';
+import { canonicalChatId } from './context-monitor.js';
 import { TeamHubError } from './engine.js';
 
 /**
@@ -267,9 +268,12 @@ function upsertMemberProfileInTx(
     notes !== null && notes !== undefined ? String(notes) : existing?.notes || '';
   const finalWt = worktreePath || existing?.worktree_path || null;
   const finalOrcaWs = orcaWorkspaceId || existing?.orca_workspace_id || null;
-  const finalOrcaChat = replaceSessionId
-    ? orcaChatSessionId || null
-    : orcaChatSessionId || existing?.orca_chat_session_id || null;
+  const finalOrcaChat = canonicalChatId(orcaChatSessionId ||
+    (!replaceSessionId && existing?.orca_chat_session_id) || '') || null;
+  const binding = replaceSessionId || finalOrcaChat !== existing?.orca_chat_session_id;
+  const boundPreset = !finalOrcaChat ? '' : binding
+    ? JSON.stringify({ agent: finalAgent, model: finalModel, effort: finalEffort })
+    : existing?.session_bound_preset || '';
   const finalLastUsedAt =
     orcaChatLastUsedAt !== null && orcaChatLastUsedAt !== undefined
       ? orcaChatLastUsedAt
@@ -304,9 +308,9 @@ function upsertMemberProfileInTx(
        role, tier, label, description, enabled, manual_only, requires_screenshot,
        preferred_agent, preferred_model, preferred_effort, preferred_surface,
        worktree_path, orca_workspace_id, orca_chat_session_id, orca_chat_last_used_at,
-       session_bound_agent, session_bound_model, session_bound_effort, session_bound_mcp_mtime,
+       session_bound_agent, session_bound_model, session_bound_effort, session_bound_mcp_mtime, session_bound_preset,
        chat_channel, web_chat_url, notes, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(role) DO UPDATE SET
        tier = excluded.tier,
        label = excluded.label,
@@ -326,6 +330,7 @@ function upsertMemberProfileInTx(
        session_bound_model = excluded.session_bound_model,
        session_bound_effort = excluded.session_bound_effort,
        session_bound_mcp_mtime = excluded.session_bound_mcp_mtime,
+       session_bound_preset = excluded.session_bound_preset,
        chat_channel = excluded.chat_channel,
        web_chat_url = excluded.web_chat_url,
        notes = excluded.notes,
@@ -350,6 +355,7 @@ function upsertMemberProfileInTx(
     finalBoundModel,
     finalBoundEffort,
     finalBoundMcpMtime,
+    boundPreset,
     finalChatChannel,
     finalWebChatUrl,
     finalNotes,
@@ -912,7 +918,7 @@ export async function bindPrimaryChatSession({
   if (!normalizedRole) {
     throw new TeamHubError('INVALID_INPUT', `Invalid role "${role}".`);
   }
-  const cleanSessionId = String(sessionId || '').trim();
+  const cleanSessionId = canonicalChatId(sessionId);
   if (!cleanSessionId) {
     throw new TeamHubError('INVALID_INPUT', 'sessionId is required to bind a primary session.');
   }

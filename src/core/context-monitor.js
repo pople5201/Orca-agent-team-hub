@@ -55,18 +55,31 @@ function parseJsonSafe(raw, fallback = null) {
   }
 }
 
-function hydrateOrcaSessionRow(row) {
+export function canonicalChatId(value) {
+  return String(value || '').trim().replace(/^(?:orca_session_id:|structured-agent-session-)/, '').trim();
+}
+
+// A provider switch can commit before a new native conversation has been created.
+// Never resume, bill context to, or delete a previous provider's handle in that gap.
+export function hydrateOrcaSessionRow(row) {
   if (!row) return null;
   const rec = parseJsonSafe(row.record_json, {}) || {};
   const chain = Array.isArray(rec.providerHandleChain) ? rec.providerHandleChain : [];
   const lastLink = chain.length > 0 ? chain[chain.length - 1] : null;
   const handle = lastLink?.handle || {};
-  const nativeId =
-    row.adopted_native_id ||
-    handle.nativeId ||
-    handle.sessionId ||
-    handle.threadId ||
-    null;
+  const handleAgent = String(handle.agent || handle.provider || '').toLowerCase();
+  const provider = String(rec.provider || handleAgent).trim().toLowerCase();
+  const switchFence = Number(rec.providerSwitchedAtFence ?? -1);
+  const staleHandle = (provider && handleAgent && provider !== handleAgent) ||
+    (switchFence >= 0 && lastLink?.mintedAtFence != null && lastLink.mintedAtFence <= switchFence);
+  const nativeId = staleHandle ? null :
+    handle.nativeId || handle.sessionId || handle.threadId || row.adopted_native_id || null;
+  const staged = rec.stagedTargetSelection;
+  const target = staged?.agent ? {
+    agent: String(staged.agent).trim().toLowerCase(),
+    model: String(staged.options?.model || ''),
+    effort: String(staged.options?.effort || ''),
+  } : null;
   const workspaceId = rec?.location?.workspaceId || null;
   let workspacePath = null;
   if (typeof workspaceId === 'string' && workspaceId.includes('::')) {
@@ -80,7 +93,10 @@ function hydrateOrcaSessionRow(row) {
   return {
     session_id: row.session_id,
     adopted_native_id: nativeId ? String(nativeId) : null,
-    provider: rec.provider ? String(rec.provider).toLowerCase() : null,
+    provider: provider || null,
+    staged_target: target,
+    boundary_fence: Math.max(switchFence, Number(rec.providerContextBoundary?.afterFence ?? -1)),
+    boundary_ms: Number(rec.providerContextBoundary?.clearedAt || 0),
     account_home: accountHomePath,
     model: rec?.options?.model ? String(rec.options.model) : '',
     effort: rec?.options?.effort ? String(rec.options.effort) : '',
@@ -122,7 +138,7 @@ function withReadOnlyOrcaSessionDb(orcaDbPath, fn) {
  * directly from Orca's internal `agent-session-domain.db` in strictly read-only mode.
  */
 export function lookupOrcaSessionRecord(orcaSessionId, { orcaDbPath = null, env = process.env } = {}) {
-  const cleanId = String(orcaSessionId || '').trim();
+  const cleanId = canonicalChatId(orcaSessionId);
   if (!cleanId) return null;
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
   return withReadOnlyOrcaSessionDb(dbPath, (db) => {
@@ -150,7 +166,7 @@ export function lookupOrcaSessionByIdOrNativeId(
   idOrNativeId,
   { orcaDbPath = null, env = process.env } = {}
 ) {
-  const cleanId = String(idOrNativeId || '').trim();
+  const cleanId = canonicalChatId(idOrNativeId);
   if (!cleanId) return null;
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
   return withReadOnlyOrcaSessionDb(dbPath, (db) => {
@@ -162,11 +178,12 @@ export function lookupOrcaSessionByIdOrNativeId(
          LEFT JOIN agent_session_tabs t ON t.session_id = r.session_id
          LEFT JOIN journal_chat_state j ON j.session_id = r.session_id
          WHERE r.session_id = ? OR r.adopted_native_id = ?
-         ORDER BY (t.tab_id IS NOT NULL) DESC, COALESCE(j.last_activity_at, 0) DESC
+         ORDER BY (r.session_id = ?) DESC, (t.tab_id IS NOT NULL) DESC, COALESCE(j.last_activity_at, 0) DESC
          LIMIT 1`
       )
-      .get(cleanId, cleanId);
-    return hydrateOrcaSessionRow(row);
+      .get(cleanId, cleanId, cleanId);
+    const record = hydrateOrcaSessionRow(row);
+    return record?.session_id === cleanId || record?.adopted_native_id === cleanId ? record : null;
   });
 }
 
@@ -174,7 +191,7 @@ export function lookupOrcaSessionByIdOrNativeId(
  * Batch lookup of Orca session records in one single read-only DB open (fast for board snapshots).
  */
 export function lookupOrcaSessionRecordsBatch(sessionIds, { orcaDbPath = null, env = process.env } = {}) {
-  const cleanIds = [...new Set((sessionIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  const cleanIds = [...new Set((sessionIds || []).map(canonicalChatId).filter(Boolean))];
   const map = new Map();
   if (cleanIds.length === 0) return map;
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
@@ -207,7 +224,7 @@ export function lookupOrcaSessionTailStateBatch(
   sessionIds,
   { orcaDbPath = null, env = process.env } = {}
 ) {
-  const cleanIds = [...new Set((sessionIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  const cleanIds = [...new Set((sessionIds || []).map(canonicalChatId).filter(Boolean))];
   const map = new Map();
   if (cleanIds.length === 0) return map;
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
@@ -216,8 +233,13 @@ export function lookupOrcaSessionTailStateBatch(
       .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_items' LIMIT 1`)
       .get();
     if (!hasTable) return;
+    const cols = new Set(db.prepare('PRAGMA table_info(journal_items)').all().map((r) => r.name));
+    const clearCheck = cols.has('context_clear')
+      ? 'OR context_clear = 1' : '';
     const stmt = db.prepare(
-      `SELECT kind, message_role, signed_out, queue_failed_outcome, payload_json
+      `SELECT kind, message_role, signed_out, queue_failed_outcome, payload_json,
+              ${cols.has('owner_fence') ? 'owner_fence' : 'NULL'} AS owner_fence,
+              ${cols.has('context_clear') ? 'context_clear' : '0'} AS context_clear
        FROM journal_items
        WHERE session_id = ? AND hidden = 0
          AND (
@@ -225,6 +247,7 @@ export function lookupOrcaSessionTailStateBatch(
            OR kind = 'error'
            OR signed_out = 1
            OR queue_failed_outcome IS NOT NULL
+           ${clearCheck}
          )
        ORDER BY ordinal DESC, sequence DESC
        LIMIT 1`
@@ -251,6 +274,8 @@ export function lookupOrcaSessionTailStateBatch(
         }
         map.set(sid, {
           session_id: sid,
+          owner_fence: row.owner_fence,
+          context_clear: Boolean(row.context_clear),
           kind: row.kind || body.kind || null,
           message_role: row.message_role || body.role || null,
           signed_out: Boolean(row.signed_out),
@@ -433,6 +458,7 @@ export function listOrcaWorkspaceSessionRecords(
            WHERE json_extract(r.record_json, '$.location.workspaceId') LIKE ?
               OR json_extract(r.record_json, '$.location.workspaceId') LIKE ?
               OR r.record_json LIKE ?
+           GROUP BY r.session_id
            ORDER BY (t.tab_id IS NOT NULL) DESC,
                     COALESCE(j.last_activity_at, CAST(json_extract(r.record_json, '$.updatedAt') AS INTEGER), 0) DESC
            LIMIT 200`
@@ -558,6 +584,73 @@ export function readAntigravityTranscriptUsage(
   }
 }
 
+// Match only the bound conversation. Another pane in the same workspace is not a fallback.
+export function findPrimaryLive(agents, sessionId, record) {
+  const sid = canonicalChatId(sessionId);
+  if (!sid) return null;
+  const nativeId = record?.session_id === sid ? record.adopted_native_id : null;
+  return agents.find((a) => {
+    if (!a || a.kind === 'terminal') return false;
+    if (a.orcaSessionId) return canonicalChatId(a.orcaSessionId) === sid;
+    const raw = canonicalChatId(a.sessionId);
+    return raw === sid || Boolean(nativeId && raw === nativeId);
+  }) || null;
+}
+
+export function sessionDeliveryHold(runtime, state) {
+  if (state === 'working') return 'queued_while_working';
+  if (state === 'blocked' || state === 'waiting') return 'queued_for_human';
+  if (runtime?.staged_target) return 'queued_for_switch';
+  return null;
+}
+
+// Orca chat IDs survive a provider switch, /clear and reopening in another window.
+// The bind snapshot is a fallback, never a reason to undo a change made inside Orca.
+export function resolvePrimaryRuntime(member, sessionRecord = null, live = null) {
+  const sid = canonicalChatId(member?.orca_chat_session_id);
+  if (!sid) return null;
+  const rec = sessionRecord && canonicalChatId(sessionRecord.session_id) === sid ? sessionRecord : null;
+  const exactLive = live ? findPrimaryLive([live], sid, rec) : null;
+  const agent = String(rec?.provider || exactLive?.agent || member.session_bound_agent ||
+    member.preferred_agent || '').trim().toLowerCase();
+  // Empty options are real defaults. In particular, don't show a Gemini model on a Codex chat.
+  const bound = member.session_bound_agent || member.preferred_agent;
+  const fallback = (key) => agent === bound
+    ? (member.session_bound_agent ? member['session_bound_' + key] : member['preferred_' + key]) || ''
+    : '';
+  const runtime = {
+    agent,
+    model: rec?.model ?? fallback('model'),
+    effort: rec?.effort ?? fallback('effort'),
+    source: rec?.provider ? 'orca' : exactLive?.agent ? 'live' : member.session_bound_agent ? 'binding' : 'preset',
+  };
+  const target = rec?.staged_target;
+  if (target && (target.agent !== agent || target.model !== runtime.model || target.effort !== runtime.effort)) {
+    runtime.staged_target = target;
+  }
+  return runtime;
+}
+
+// The CLI can retain the previous provider's last reply until the new one responds.
+// Apply the same boundary to quota warnings, decision prompts and reply previews.
+export function currentSessionActivity(record, live, tail) {
+  const fence = record?.boundary_fence ?? -1;
+  const clearedAt = record?.boundary_ms || 0;
+  const beforeBoundary = tail?.context_clear ||
+    (fence >= 0 && tail?.owner_fence != null && tail.owner_fence <= fence) ||
+    (clearedAt && tail?.observed_at_ms && tail.observed_at_ms <= clearedAt);
+  const unconfirmed = (fence >= 0 || clearedAt) && !(
+    (tail?.owner_fence != null && tail.owner_fence > fence) ||
+    (tail?.observed_at_ms && tail.observed_at_ms > clearedAt)
+  );
+  if (beforeBoundary || unconfirmed) return { tailItem: null, lastAssistantMessage: '' };
+  const differentAgent = live?.agent && record?.provider && live.agent !== record.provider;
+  return {
+    tailItem: tail || null,
+    lastAssistantMessage: differentAgent ? '' : live?.lastAssistantMessage || '',
+  };
+}
+
 /**
  * Computes whether a role's bound primary session has drifted from its current panel config
  * (Agent / Model / Effort) or from the latest on-disk Team-Hub MCP source mtime.
@@ -585,29 +678,20 @@ export function computeMemberConfigDrift(
   const boundModel = String(member.session_bound_model || '').trim();
   const boundEffort = String(member.session_bound_effort || '').trim().toLowerCase();
 
-  if (boundAgent) {
-    if (boundAgent !== prefAgent) {
-      modelDrifted = true;
-      reasons.push(`Agent 已从 ${boundAgent} 改为 ${prefAgent}`);
-    }
-    // Empty `prefModel` / `prefEffort` means "默认（由 Agent / 对话窗口决定）" — NEVER treat
-    // Orca's concrete runtime default (e.g. `gemini-4-hydrogen` / `xhigh`) as config drift!
-    if (prefModel && boundModel !== prefModel) {
-      modelDrifted = true;
-      reasons.push(`模型已从 ${boundModel || '默认'} 改为 ${prefModel}`);
-    }
-    if (prefEffort && boundEffort !== prefEffort) {
-      modelDrifted = true;
-      reasons.push(`思考强度已从 ${boundEffort || '默认'} 改为 ${prefEffort}`);
-    }
-  } else if (sessionRecord) {
-    if (sessionRecord.provider && sessionRecord.provider !== prefAgent) {
-      modelDrifted = true;
-      reasons.push(`会话 Agent (${sessionRecord.provider}) 与面板配置 (${prefAgent}) 不一致`);
-    }
-    if (prefModel && sessionRecord.model && sessionRecord.model !== prefModel) {
-      modelDrifted = true;
-      reasons.push(`会话模型 (${sessionRecord.model}) 与面板配置 (${prefModel}) 不一致`);
+  // Only a changed panel preset can request rotation. If the user already applied that
+  // preset in this chat, the launch-time snapshot no longer represents pending work.
+  const current = resolvePrimaryRuntime(member, sessionRecord);
+  const baseline = parseJsonSafe(member.session_bound_preset) ||
+    (boundAgent ? { agent: boundAgent, model: boundModel, effort: boundEffort } : null);
+  if (baseline) {
+    const agentChanged = baseline.agent !== prefAgent;
+    const modelChanged = prefModel && baseline.model !== prefModel;
+    const effortChanged = prefEffort && baseline.effort !== prefEffort;
+    if (agentChanged || modelChanged || effortChanged) {
+      if (current.agent !== prefAgent) reasons.push(`Agent 预设为 ${prefAgent}，当前为 ${current.agent}`);
+      if (prefModel && current.model !== prefModel) reasons.push(`模型预设为 ${prefModel}，当前为 ${current.model || '默认'}`);
+      if (prefEffort && current.effort !== prefEffort) reasons.push(`思考强度预设为 ${prefEffort}，当前为 ${current.effort || '默认'}`);
+      modelDrifted = reasons.length > 0;
     }
   }
 
@@ -617,7 +701,7 @@ export function computeMemberConfigDrift(
     if (boundMcpMtime > 0) {
       if (boundMcpMtime + 2000 < latestMcpSourceMtimeMs) {
         mcpDrifted = true;
-        reasons.push('Team-Hub MCP 源码已升级，当前主会话仍持有旧版 MCP 进程');
+        reasons.push('绑定后 Team-Hub MCP 源码有更新');
       }
     } else if (sessionRecord?.created_at_ms && sessionRecord.created_at_ms + 2000 < latestMcpSourceMtimeMs) {
       mcpDrifted = true;

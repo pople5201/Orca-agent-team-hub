@@ -16,8 +16,13 @@ import {
   setOrcaWorktreeDisplayName,
 } from '../core/catalog.js';
 import {
+  canonicalChatId,
   computeMemberConfigDrift,
+  currentSessionActivity,
   detectSessionRuntimeAnomaly,
+  findPrimaryLive,
+  resolvePrimaryRuntime,
+  sessionDeliveryHold,
   isGovernanceRole,
   listOrcaWorkspaceSessionRecords,
   lookupOrcaSessionByIdOrNativeId,
@@ -36,6 +41,7 @@ import {
   utcNow,
 } from '../core/db.js';
 import {
+  acknowledgeAppliedPreset,
   assertCanAutoSpawnSession,
   canRoleRotateSessionNow,
   coalesceQueuedDeliveriesForRole,
@@ -437,11 +443,9 @@ async function buildProjectsOverview(orca) {
       const liveCli = cliBySessionId.get(sid) || null;
       // Only flag anomalies on currently open tabs (closed historical tabs won't nag forever)
       if (!rec?.tab_open && !liveCli) continue;
-      const tailItem = tailStateMap.get(sid) || null;
       const anomaly = detectSessionRuntimeAnomaly({
         state: liveCli?.state || 'done',
-        lastAssistantMessage: liveCli?.lastAssistantMessage || '',
-        tailItem,
+        ...currentSessionActivity(rec, liveCli, tailStateMap.get(sid)),
         updatedAtMs: liveCli?.updatedAt || rec?.last_activity_at_ms || null,
       });
       if (
@@ -456,6 +460,7 @@ async function buildProjectsOverview(orca) {
               ['PENDING', 'IN_PROGRESS', 'CHANGES_REQUESTED'].includes(t.status)
           )
           .map((t) => t.id);
+        const runtime = resolvePrimaryRuntime(m, rec, liveCli);
         runtimeAnomalies.push({
           project_id: p.project_id,
           project_name: p.name,
@@ -463,8 +468,8 @@ async function buildProjectsOverview(orca) {
           role_label: m.label || m.role,
           session_id: sid,
           short_id: shortSid(sid),
-          provider: rec?.provider || m.preferred_agent || 'antigravity',
-          model: rec?.model || m.preferred_model || '',
+          provider: runtime.agent,
+          model: runtime.model,
           blocked_task_ids: blockedTasks,
           ...anomaly,
         });
@@ -890,26 +895,19 @@ async function inspectWorkspaceLiveSessions(orca, workspaceId, boundSessionId = 
       .map((a) => {
         // Orca's `agents.list` may return provider `adopted_native_id` in `.sessionId`;
         // normalize to canonical `orca_session_id` so we never confuse nativeId with orcaSessionId!
-        const rec = a?.sessionId ? lookupOrcaSessionByIdOrNativeId(a.sessionId) : null;
+        const id = canonicalChatId(a.orcaSessionId || a.sessionId);
+        const rec = id && a.kind !== 'terminal' ? lookupOrcaSessionByIdOrNativeId(id) : null;
         return {
           ...a,
           rawSessionId: a?.sessionId || null,
-          orcaSessionId: rec?.session_id || null,
+          orcaSessionId: a.kind === 'terminal' ? null : rec?.session_id || canonicalChatId(a.orcaSessionId) || null,
           nativeId: rec?.adopted_native_id || a?.sessionId || null,
         };
       })
       .sort((a, b) => Number(b.stateStartedAt || 0) - Number(a.stateStartedAt || 0));
 
     const boundRec = boundSessionId ? lookupOrcaSessionByIdOrNativeId(boundSessionId) : null;
-    const boundNative = boundRec?.adopted_native_id || null;
-    const primaryAgent = boundSessionId
-      ? sorted.find(
-          (a) =>
-            a.orcaSessionId === boundSessionId ||
-            a.rawSessionId === boundSessionId ||
-            (boundNative && a.rawSessionId === boundNative)
-        ) || null
-      : null;
+    const primaryAgent = findPrimaryLive(sorted, boundSessionId, boundRec);
     const busy = sorted.some((a) => a.state === 'working');
     const primaryBusy = Boolean(primaryAgent && primaryAgent.state === 'working');
     const chatSession = sorted.find((a) => a.orcaSessionId);
@@ -976,11 +974,11 @@ function readReadOnlyCurrentK(rec, fallbackAgent = '') {
  * 2. If target worktree has any `working` agent, leave rows `QUEUED` (NEVER spawn parallel tab!).
  * 3. HARD LOCK: `lead` & `pm` NEVER auto-launch — if unbound/unreachable, keep rows `QUEUED` & alert human.
  * 4. Workers only launch a new session in 3 cases: cold start/unreachable, valid PM `rotate_session=true`,
- *    or idle Agent/Model/MCP drift (strictly blocked during `CHANGES_REQUESTED` & open `ops_release` windows).
+ *    or a pending panel preset change (blocked during rework and open release windows).
  */
-async function deliverCoalescedBundleForRole(
+export async function deliverCoalescedBundleForRole(
   orca,
-  { db, projectId, projectName, role, bundle, focus = false }
+  { db, projectId, projectName, role, bundle, focus = false, loadChats = listLiveOrcaAgentsViaCli }
 ) {
   const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, role);
   const member = resolved.member;
@@ -1154,7 +1152,22 @@ async function deliverCoalescedBundleForRole(
   }
 
   const boundSessionId = member.orca_chat_session_id || null;
+  // Some hosts expose only terminal activity through agents.list. Consult the exact chat
+  // before delivery so an awaiting approval or staged switch cannot trigger a second launch.
+  const chats = boundSessionId ? await loadChats() : [];
+  // A person may have rebound or paused this role while the host was answering.
+  const latest = db.prepare('SELECT orca_chat_session_id, chat_channel, manual_only FROM member_profiles WHERE role = ?').get(role);
+  if (canonicalChatId(latest?.orca_chat_session_id) !== canonicalChatId(boundSessionId) ||
+      latest?.chat_channel === 'web_ego' || latest?.manual_only) {
+    return { woken: false, via: 'queued_after_rebind', role, label, queued_count: bundle.count };
+  }
   const sessionRecord = boundSessionId ? lookupOrcaSessionRecord(boundSessionId) : null;
+  const primary = findPrimaryLive(chats, boundSessionId, sessionRecord) || live.primaryAgent;
+  const runtime = resolvePrimaryRuntime(member, sessionRecord, primary);
+  if (sessionRecord?.tab_open) acknowledgeAppliedPreset(db, member, runtime);
+  const hold = sessionDeliveryHold(runtime, primary?.state) ||
+    sessionDeliveryHold(runtime, live.primaryAgent?.state);
+  if (hold) return { woken: false, via: hold, role, label, queued_count: bundle.count };
   const latestMcpMtimeMs = getLatestMcpSourceMtimeMs();
   const drift = computeMemberConfigDrift(member, {
     latestMcpSourceMtimeMs: latestMcpMtimeMs,
@@ -1189,7 +1202,7 @@ async function deliverCoalescedBundleForRole(
     if (drift.drifted) {
       await notifyHumanOnce(orca, `gov-drift:${projectId}:${role}:${boundSessionId}`, {
         title: `Team-Hub · ${projectName || projectId}（配置/MCP 已更新）`,
-        body: `【${label}】模型配置或 MCP 已更新（${drift.reasons.join('；')}），旧会话 #${shortSid(boundSessionId)} 不会热生效，建议方便时手动重开并点击「绑定主会话」。`,
+        body: `【${label}】主会话 #${shortSid(boundSessionId)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
         cooldownMs: 5 * 60_000,
       });
     }
@@ -1363,7 +1376,8 @@ async function deliverCoalescedBundleForRole(
   }
 
   // Scenario 1 recovery for Workers: original primary session genuinely closed/unreachable -> rebuild ONE session
-  if (sent.unreachable) {
+  // A provider handover can briefly reject mail even though the chat is still open.
+  if (sent.unreachable && !lookupOrcaSessionRecord(boundSessionId)?.tab_open) {
     const recoveryReason = `原主会话 #${shortSid(boundSessionId)} 已关闭或不可达（${sent.errorCode || 'unreachable'}），自动重建唯一主会话并带入持久记忆卡。`;
     const recoveryPrompt = buildRoleHandoffMessage(member, resolved.path, bundle.body, {
       isNewSession: true,
@@ -1426,6 +1440,9 @@ async function deliverCoalescedBundleForRole(
 async function drainPendingDeliveries(orca, { projectId = null, targetRole = null, focus = false } = {}) {
   if (drainingDeliveries) return { skipped: true, results: [] };
   drainingDeliveries = true;
+  // At most one CLI inventory per drain, even when many roles are waiting.
+  let chats;
+  const loadChats = () => (chats ??= listLiveOrcaAgentsViaCli());
   const results = [];
   let anyChanged = false;
 
@@ -1460,6 +1477,7 @@ async function drainPendingDeliveries(orca, { projectId = null, targetRole = nul
           try {
             const res = await deliverCoalescedBundleForRole(orca, {
               db: entry.db,
+              loadChats,
               projectId: p.project_id,
               projectName: p.name,
               role,
@@ -1863,14 +1881,17 @@ async function syncAllProjectsDependenciesOnStartup(orca) {
   }
 }
 
+let previousRuntimeSummary = '';
+
 /**
- * Periodic read-only check for:
+ * Periodic check for:
  * 1) Runtime model anomalies (quota/capacity limit, auth expiry, context overflow, API errors)
  * 2) Governance (`lead` / `pm`) config/MCP drift
  * 3) Automatic detection of `lead` / `pm` waiting on a human decision in chat (even if the agent
  *    forgot to call `decision_record(action="ask_human")`), plus auto-clear once human replies!
  */
 async function monitorGovernanceDriftAndContext(orca) {
+  const runtimeSummary = [];
   const projects = listRegisteredProjects();
   const latestMcpMtimeMs = getLatestMcpSourceMtimeMs();
   const allCliAgents = await listLiveOrcaAgentsViaCli().catch(() => []);
@@ -1896,14 +1917,18 @@ async function monitorGovernanceDriftAndContext(orca) {
         if (!m.orca_chat_session_id) continue;
         const rec = recordMap.get(m.orca_chat_session_id) || null;
         const liveCli = cliBySessionId.get(m.orca_chat_session_id) || null;
-        const tailItem = tailStateMap.get(m.orca_chat_session_id) || null;
+        if (rec?.tab_open && m.chat_channel !== 'web_ego') {
+          acknowledgeAppliedPreset(entry.db, m, resolvePrimaryRuntime(m, rec, liveCli));
+        }
+        const activity = currentSessionActivity(rec, liveCli, tailStateMap.get(m.orca_chat_session_id));
+        runtimeSummary.push([p.project_id, m.role, rec?.session_id, rec?.provider, rec?.model,
+          rec?.effort, rec?.tab_open, rec?.staged_target, liveCli?.agent, liveCli?.state]);
 
         // Runtime anomaly detection for ALL roles (quota/capacity limit, auth expiry, context overflow, API error)
         if (rec?.tab_open || liveCli) {
           const anomaly = detectSessionRuntimeAnomaly({
             state: liveCli?.state || 'done',
-            lastAssistantMessage: liveCli?.lastAssistantMessage || '',
-            tailItem,
+            ...activity,
             updatedAtMs: liveCli?.updatedAt || rec?.last_activity_at_ms || null,
           });
           if (
@@ -1934,8 +1959,8 @@ async function monitorGovernanceDriftAndContext(orca) {
               orca,
               `gov-periodic-drift:${p.project_id}:${m.role}:${m.orca_chat_session_id}:${latestMcpMtimeMs}`,
               {
-                title: `Team-Hub · ${p.name}（${m.label || m.role} 需手动重开）`,
-                body: `【${m.label || m.role}】模型或 MCP 已更新（${drift.reasons.join('；')}），旧会话 #${shortSid(m.orca_chat_session_id)} 不会热生效，建议方便时手动重开并点击「绑定主会话」。`,
+                title: `Team-Hub · ${p.name}（${m.label || m.role} 预设或 MCP 更新）`,
+                body: `【${m.label || m.role}】主会话 #${shortSid(m.orca_chat_session_id)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
                 cooldownMs: 15 * 60_000,
               }
             );
@@ -1950,7 +1975,7 @@ async function monitorGovernanceDriftAndContext(orca) {
             const topGovForProject = snap.top_governance_role || 'lead';
             const detected =
               m.role === topGovForProject || liveCli.state === 'waiting' || liveCli.state === 'blocked'
-                ? detectHumanDecisionNeededInMessage(liveCli.lastAssistantMessage || '', {
+                ? detectHumanDecisionNeededInMessage(activity.lastAssistantMessage, {
                     state: liveCli.state,
                     role: m.role,
                   })
@@ -1991,7 +2016,7 @@ async function monitorGovernanceDriftAndContext(orca) {
                   sourceKey,
                   question: detected.question,
                   options: detected.options || [],
-                  context: String(liveCli.lastAssistantMessage || '').slice(0, 600),
+                  context: activity.lastAssistantMessage.slice(0, 600),
                   nowIso: utcNow(),
                 })
               );
@@ -2018,6 +2043,12 @@ async function monitorGovernanceDriftAndContext(orca) {
     }
   }
 
+  // A model/agent selection can change without an agent.status.changed event.
+  const summary = JSON.stringify(runtimeSummary);
+  if (previousRuntimeSummary && summary !== previousRuntimeSummary) {
+    orca.panels.post('team-hub.updated', { reason: 'session_runtime_changed', utc_now: utcNow() });
+  }
+  previousRuntimeSummary = summary;
   if (anyHumanDecisionChanged) {
     await refreshStatusBar(orca);
     orca.panels.post('team-hub.updated', {
@@ -2340,7 +2371,7 @@ export default async function activate(orca) {
                 session_id: r.session_id,
                 short_id: shortSid(r.session_id),
                 title: cli?.title || r.title || m.label || m.role,
-                preview: cli?.lastAssistantMessage ? String(cli.lastAssistantMessage).replace(/\s+/g, ' ').slice(0, 72) : '',
+                preview: currentSessionActivity(r, cli, tailStateMap.get(r.session_id)).lastAssistantMessage.replace(/\s+/g, ' ').slice(0, 72),
                 provider: r.provider || cli?.agent || m.preferred_agent,
                 state: cli?.state || 'done',
                 updated_at: cli?.updatedAt
@@ -2378,45 +2409,31 @@ export default async function activate(orca) {
             const sessionRecord = m.orca_chat_session_id
               ? sessionRecordMap.get(m.orca_chat_session_id) || null
               : null;
-            const boundNativeId = sessionRecord?.adopted_native_id || null;
-
-            if (liveAgents.length > 0) {
-              const sorted = [...liveAgents].sort(
-                (a, b) => Number(b.stateStartedAt || 0) - Number(a.stateStartedAt || 0)
-              );
-              const primaryLive = m.orca_chat_session_id
-                ? sorted.find(
-                    (a) =>
-                      a.sessionId === m.orca_chat_session_id ||
-                      (boundNativeId && a.sessionId === boundNativeId)
-                  ) || null
-                : null;
-              const focusAgent = primaryLive || sorted[0];
-              m.live_agent = focusAgent.agent || null;
-              m.live_state = focusAgent.state || null;
-              m.live_title = focusAgent.title || null;
-              m.live_agents_count = liveAgents.length;
-              m.primary_live_state = primaryLive ? primaryLive.state : null;
-              m.primary_live_found = Boolean(primaryLive || openTabMap.has(m.orca_chat_session_id));
-            } else {
-              m.live_agents_count = m.open_workspace_sessions.length;
-              m.primary_live_state = null;
-              m.primary_live_found = Boolean(openTabMap.has(m.orca_chat_session_id));
-            }
-
-            const isTabOpen = Boolean(sessionRecord?.tab_open || m.primary_live_found);
-            const primaryCli = m.orca_chat_session_id ? cliOpenById.get(m.orca_chat_session_id) || null : null;
+            const sid = m.orca_chat_session_id;
+            const primaryCli = cliOpenById.get(sid) || null;
+            const primaryLive = findPrimaryLive(liveAgents, sid, sessionRecord);
+            const primary = primaryCli || primaryLive;
+            const isTabOpen = Boolean(sessionRecord?.tab_open || primary || openTabMap.has(sid));
+            const runtime = resolvePrimaryRuntime(m, sessionRecord, primary);
+            const activity = currentSessionActivity(sessionRecord, primaryCli, tailStateMap.get(sid));
+            m.live_agents_count = Math.max(liveAgents.length, m.open_workspace_sessions.length);
+            m.primary_live_state = primary?.state || null;
+            m.primary_live_found = isTabOpen;
+            m.live_agent = isTabOpen ? runtime?.agent || null : null;
+            m.live_state = m.primary_live_state;
+            m.live_title = primary?.title || null;
             m.primary_session_info = m.orca_chat_session_id
               ? {
                   session_id: m.orca_chat_session_id,
                   short_id: shortSid(m.orca_chat_session_id),
                   native_id: sessionRecord?.adopted_native_id || null,
                   title: primaryCli?.title || sessionRecord?.title || m.live_title || m.label || m.role,
-                  preview: primaryCli?.lastAssistantMessage
-                    ? String(primaryCli.lastAssistantMessage).replace(/\s+/g, ' ').slice(0, 72)
-                    : '',
-                  provider: sessionRecord?.provider || m.session_bound_agent || m.preferred_agent,
-                  model: sessionRecord?.model || m.session_bound_model || m.preferred_model || '',
+                  preview: activity.lastAssistantMessage.replace(/\s+/g, ' ').slice(0, 72),
+                  provider: runtime.agent,
+                  model: runtime.model,
+                  effort: runtime.effort,
+                  source: runtime.source,
+                  staged_target: runtime.staged_target || null,
                   last_used_at:
                     m.orca_chat_last_used_at ||
                     sessionRecord?.last_activity_at ||
@@ -2435,15 +2452,11 @@ export default async function activate(orca) {
 
             m.current_k = readReadOnlyCurrentK(sessionRecord, m.preferred_agent);
 
-            const tailItem = m.orca_chat_session_id
-              ? tailStateMap.get(m.orca_chat_session_id) || null
-              : null;
             m.runtime_anomaly =
               m.orca_chat_session_id && isTabOpen
                 ? detectSessionRuntimeAnomaly({
                     state: primaryCli?.state || m.primary_live_state || m.live_state || 'done',
-                    lastAssistantMessage: primaryCli?.lastAssistantMessage || '',
-                    tailItem,
+                    ...activity,
                     updatedAtMs: primaryCli?.updatedAt || sessionRecord?.last_activity_at_ms || null,
                   })
                 : { has_error: false };
@@ -2707,10 +2720,13 @@ export default async function activate(orca) {
         if (
           isGovernanceRole(result?.member?.role) &&
           result?.model_config_changed &&
-          result?.member?.orca_chat_session_id
+          result?.member?.orca_chat_session_id &&
+          computeMemberConfigDrift(result.member, {
+            sessionRecord: lookupOrcaSessionRecord(result.member.orca_chat_session_id),
+          }).model_drifted
         ) {
           const lbl = result.member.label || result.member.role;
-          governanceDriftNotice = `【${lbl}】模型配置已更新，旧主会话 #${shortSid(result.member.orca_chat_session_id)} 不会热生效，建议方便时手动重开对话并点击「绑定主会话」。`;
+          governanceDriftNotice = `【${lbl}】新建对话的预设已更新。可在主会话 #${shortSid(result.member.orca_chat_session_id)} 内切换 Agent 或模型，原绑定保留。`;
           await notifyHumanOnce(
             orca,
             `gov-save-drift:${input?.projectId}:${result.member.role}:${Date.now()}`,
@@ -2847,12 +2863,7 @@ export default async function activate(orca) {
         if (resolved.workspaceId && orca.host.has('agents.list') && orca.host.has('terminal.focus')) {
           try {
             const list = await orca.host.call('agents.list', { workspaceId: resolved.workspaceId });
-            const nativeId = rec?.adopted_native_id || null;
-            const match = (list?.agents || []).find(
-              (a) =>
-                a.terminalId &&
-                (a.sessionId === sessionId || (nativeId && a.sessionId === nativeId))
-            );
+            const match = findPrimaryLive(list?.agents || [], sessionId, rec);
             if (match?.terminalId) {
               const foc = await orca.host.call('terminal.focus', { terminalId: match.terminalId });
               terminalFocused = Boolean(foc?.focused);
@@ -2902,13 +2913,13 @@ export default async function activate(orca) {
         // Map every entry back to its canonical `orca_session_id` so the same conversation NEVER appears twice!
         const liveByOrcaId = new Map();
         for (const a of liveAgents) {
-          if (!a?.sessionId) continue;
-          let canonicalOrcaId = dbById.has(a.sessionId)
-            ? a.sessionId
-            : nativeToOrcaId.get(a.sessionId) || null;
+          const rawId = canonicalChatId(a.orcaSessionId || a.sessionId);
+          if (a.kind === 'terminal' || !rawId) continue;
+          let canonicalOrcaId = dbById.has(rawId) ? rawId : nativeToOrcaId.get(rawId) || null;
           if (!canonicalOrcaId) {
-            const resolvedRec = lookupOrcaSessionByIdOrNativeId(a.sessionId);
-            if (resolvedRec?.session_id) {
+            const resolvedRec = lookupOrcaSessionByIdOrNativeId(rawId);
+            if (resolvedRec?.session_id && (!resolvedRec.workspace_path ||
+              canonPath(resolvedRec.workspace_path) === canonPath(resolved.path))) {
               canonicalOrcaId = resolvedRec.session_id;
               if (!dbById.has(canonicalOrcaId)) dbById.set(canonicalOrcaId, resolvedRec);
             }
@@ -2940,6 +2951,7 @@ export default async function activate(orca) {
           ...dbById.keys(),
         ]);
 
+        const tails = lookupOrcaSessionTailStateBatch([...allIds]);
         const sessions = [];
         for (const sid of allIds) {
           const dbRec = dbById.get(sid) || null;
@@ -2987,8 +2999,9 @@ export default async function activate(orca) {
             provider,
             model: dbRec?.model || '',
             effort: dbRec?.effort || '',
+            staged_target: dbRec?.staged_target || null,
             title: cli?.title || live?.title || dbRec?.title || resolved.member.label || sid.slice(0, 8),
-            preview: cli?.lastAssistantMessage ? String(cli.lastAssistantMessage).slice(0, 120) : '',
+            preview: currentSessionActivity(dbRec, cli, tails.get(sid)).lastAssistantMessage.slice(0, 120),
             current_k: readReadOnlyCurrentK(dbRec, provider),
             updated_at_ms: updatedAtMs,
             updated_at: updatedAtMs ? new Date(updatedAtMs).toISOString() : dbRec?.updated_at || null,
@@ -3024,7 +3037,7 @@ export default async function activate(orca) {
         if (!projectId || !role) throw new Error('projectId and role are required.');
 
         const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, role);
-        let sessionId = input?.sessionId ? String(input.sessionId).trim() : '';
+        let sessionId = canonicalChatId(input?.sessionId);
 
         if (!sessionId) {
           // Auto-pick the newest live session in this role's worktree
@@ -3033,7 +3046,7 @@ export default async function activate(orca) {
             sessionId = live.sessionId;
           } else if (resolved.path) {
             const recs = listOrcaWorkspaceSessionRecords(resolved.path, { limit: 1 });
-            if (recs[0]?.session_id) sessionId = recs[0].session_id;
+            if (recs[0]?.tab_open) sessionId = recs[0].session_id;
           }
         }
         if (!sessionId) {
@@ -3044,9 +3057,18 @@ export default async function activate(orca) {
 
         // Normalize in case a provider nativeId was passed instead of canonical orca_session_id
         const rec = lookupOrcaSessionByIdOrNativeId(sessionId);
-        if (rec?.session_id) {
-          sessionId = rec.session_id;
+        let verifiedChat = null;
+        if (!rec) {
+          verifiedChat = findPrimaryLive(await listLiveOrcaAgentsViaCli(), sessionId);
+          const wt = verifiedChat?.worktreeId;
+          if (!wt?.includes('::') || canonPath(wt.slice(wt.indexOf('::') + 2)) !== canonPath(resolved.path)) {
+            throw new Error('无法确认此 ID 属于当前工作区的聊天，请刷新列表后重新选择。');
+          }
         }
+        if (rec?.workspace_path && resolved.path && canonPath(rec.workspace_path) !== canonPath(resolved.path)) {
+          throw new Error('该对话属于其他工作区，请在当前角色的对话列表中选择主会话。');
+        }
+        if (rec?.session_id) sessionId = rec.session_id;
         const latestMcpMtimeMs = getLatestMcpSourceMtimeMs();
         // Record actual MCP freshness based on when this session started (or current mtime if freshly opened)
         const boundMcpMtime =
@@ -3058,9 +3080,9 @@ export default async function activate(orca) {
           projectId,
           role: resolved.member.role,
           sessionId,
-          boundAgent: rec?.provider || resolved.member.preferred_agent,
-          boundModel: rec?.model ?? resolved.member.preferred_model,
-          boundEffort: rec?.effort ?? resolved.member.preferred_effort,
+          boundAgent: rec?.provider || verifiedChat?.agent || resolved.member.preferred_agent,
+          boundModel: rec?.model ?? '',
+          boundEffort: rec?.effort ?? '',
           boundMcpMtime,
           actorRole: 'human',
           actorSource: 'orca_panel',
@@ -3131,6 +3153,10 @@ export default async function activate(orca) {
         }
         const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, role);
         const rec = lookupOrcaSessionRecord(sessionId);
+        if (rec?.workspace_path && resolved.path && canonPath(rec.workspace_path) !== canonPath(resolved.path)) {
+          throw new Error('请在对话所属工作区内恢复。');
+        }
+        if (rec?.tab_open) throw new Error('此对话已在 Orca 中打开，请直接使用原对话。');
 
         if (mode === 'resume' && rec?.adopted_native_id && resolved.workspaceId && orca.host.has('agent.resume')) {
           const provider = rec.provider || resolved.member.preferred_agent || 'claude';

@@ -13,6 +13,7 @@ import {
 import {
   computeMemberConfigDrift,
   lookupOrcaSessionRecordsBatch,
+  resolvePrimaryRuntime,
   readAntigravityTranscriptUsage,
 } from '../core/context-monitor.js';
 import {
@@ -650,6 +651,11 @@ const DASHBOARD_HTML = `<!doctype html>
               : '<span class="pill">未添加</span>');
 
         const pInfo = m.primary_session_info || null;
+        const current = m.chat_channel !== 'web_ego' && pInfo?.tab_open && pInfo.source === 'orca' ? pInfo : null;
+        const model = current ? current.model : m.preferred_model;
+        const effort = current ? current.effort : m.preferred_effort;
+        const pending = current?.staged_target;
+        const preset = [m.preferred_agent, m.preferred_model, m.preferred_effort].filter(Boolean).join(' · ');
         const drift = m.config_drift || { drifted: false };
         const queuedCount = Number(m.pending_delivery_count || 0);
         const ctxPill = m.current_k !== null && m.current_k !== undefined
@@ -660,9 +666,11 @@ const DASHBOARD_HTML = `<!doctype html>
           '<div class="role-top"><span class="role-name">' + esc(m.label) + ' <span class="mono muted">' + esc(m.role) + '</span></span>' + statusPill + '</div>' +
           '<div class="task-meta">' +
             '<span class="pill blue">' + (surf === 'terminal' ? '⌨️ CLI' : '💬 对话') + '</span>' +
-            '<span class="pill">' + esc(m.preferred_agent || 'antigravity') + '</span>' +
-            (m.preferred_model ? '<span class="pill mono">' + esc(m.preferred_model) + '</span>' : '') +
-            (m.preferred_effort ? '<span class="pill">思考:' + esc(m.preferred_effort) + '</span>' : '') +
+            '<span class="pill" title="新建对话预设 · ' + esc(preset) + '">' +
+              (current ? '当前 ' : '预设 ') + esc(current?.provider || m.preferred_agent || 'antigravity') + '</span>' +
+            (model ? '<span class="pill mono">' + esc(model) + '</span>' : '') +
+            (effort ? '<span class="pill">思考 ' + esc(effort) + '</span>' : '') +
+            (pending ? '<span class="pill amber">待切换至 ' + esc([pending.agent, pending.model, pending.effort].filter(Boolean).join(' · ')) + '</span>' : '') +
             ctxPill +
             (pInfo ? '<span class="pill mono" title="' + esc(pInfo.session_id) + '">主会话 #' + esc(pInfo.short_id) + '</span>' : '') +
             (queuedCount > 0 ? '<span class="pill amber">待投递 ' + esc(queuedCount) + '</span>' : '') +
@@ -927,7 +935,7 @@ const DASHBOARD_HTML = `<!doctype html>
                 '<option value="chat"' + (surf === 'chat' ? ' selected' : '') + '>💬 对话模式 (Chat)</option>' +
                 '<option value="terminal"' + (surf === 'terminal' ? ' selected' : '') + '>⌨️ 命令行 (Terminal)</option>' +
               '</select></div>' +
-            '<div><div class="muted" style="margin-bottom:4px">Agent（不限厂商）</div>' +
+            '<div><div class="muted" style="margin-bottom:4px">新建对话的 Agent 预设</div>' +
               '<select id="memAgent" style="width:100%">' + buildAgentOpts(m.preferred_agent || 'antigravity') + '</select></div>' +
             '<div><div class="muted" style="margin-bottom:4px">思考强度</div>' +
               '<select id="memEffort" style="width:100%">' + buildEffortOpts(m.preferred_effort || '') + '</select></div>' +
@@ -1887,11 +1895,17 @@ export function createWebServer({ env = process.env } = {}) {
           const recMap = lookupOrcaSessionRecordsBatch(sids, { env });
           for (const m of board.members) {
             const rec = m.orca_chat_session_id ? recMap.get(m.orca_chat_session_id) || null : null;
+            const runtime = resolvePrimaryRuntime(m, rec);
             m.primary_session_info = m.orca_chat_session_id
               ? {
                   session_id: m.orca_chat_session_id,
                   short_id: String(m.orca_chat_session_id).slice(0, 8),
                   native_id: rec?.adopted_native_id || null,
+                  provider: runtime.agent,
+                  model: runtime.model,
+                  effort: runtime.effort,
+                  source: runtime.source,
+                  staged_target: runtime.staged_target || null,
                   title: rec?.title || m.label || m.role,
                   last_used_at: m.orca_chat_last_used_at || rec?.last_activity_at || null,
                   exists_in_orca: Boolean(rec),

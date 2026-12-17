@@ -15,6 +15,7 @@ import {
   runImmediateTransaction,
 } from '../src/core/db.js';
 import {
+  acknowledgeAppliedPreset,
   arbitrateTask,
   assertCanAutoSpawnSession,
   canRoleRotateSessionNow,
@@ -49,12 +50,19 @@ import {
   ensurePlugAndPlayBootstrap,
   extractChatSessionId,
   getLatestMcpSourceMtimeMs,
+  normalizeLiveChats,
   isTeamHubMcpProcessCommand,
   parseAgyModelsOutput,
   resolveEffectiveMcpServerPath,
 } from '../src/core/catalog.js';
 import {
   computeMemberConfigDrift,
+  currentSessionActivity,
+  findPrimaryLive,
+  hydrateOrcaSessionRow,
+  lookupOrcaSessionTailStateBatch,
+  resolvePrimaryRuntime,
+  sessionDeliveryHold,
   detectSessionRuntimeAnomaly,
   listOrcaWorkspaceSessionRecords,
   lookupOrcaSessionByIdOrNativeId,
@@ -72,6 +80,7 @@ import {
 import {
   addGitMemberToProject,
   bindPrimaryChatSession,
+  bindWorktreeToRole,
   inspectGitRepoBaseRef,
   provisionGitTeamProject,
   removeMemberFromProject,
@@ -86,6 +95,7 @@ import { resolveIdentity } from '../src/core/identity.js';
 import { applyOrcaWorktreeLayout } from '../src/core/worktree-layout.js';
 import { startWebServer } from '../src/daemon/web-server.js';
 import { TOOLS } from '../src/mcp/server.js';
+import { deliverCoalescedBundleForRole } from '../src/plugin/worker.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3977,4 +3987,267 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
     assert.equal(prunedEsc.pruned_ids.length, 2);
     assert.equal(listQueuedDeliveries(dbEntry.db, 'lead').length, 0);
   });
+});
+
+describe('14. Orca in-place chat changes', () => {
+  const member = {
+    orca_chat_session_id: 'chat-one',
+    preferred_agent: 'antigravity', preferred_model: 'model-a', preferred_effort: 'high',
+    session_bound_agent: 'antigravity', session_bound_model: 'model-a', session_bound_effort: 'high',
+  };
+
+  test('track the canonical chat across panes, terminal IDs and provider-native ID changes', () => {
+    const entries = normalizeLiveChats([
+      { kind: 'terminal', orcaSessionId: 'terminal-a', agent: 'claude' },
+      { kind: 'chat', orcaSessionId: 'chat-two', agent: 'claude', state: 'working' },
+      { kind: 'chat', orcaSessionId: 'chat-one', agent: 'antigravity', updatedAt: 10 },
+      { kind: 'chat', orcaSessionId: 'orca_session_id:chat-one', agent: 'codex', updatedAt: 15 },
+    ]);
+    assert.equal(entries.length, 2);
+    const found = findPrimaryLive(entries, member.orca_chat_session_id);
+    assert.equal(found.agent, 'codex');
+    assert.equal(findPrimaryLive([entries[0]], member.orca_chat_session_id), null);
+    assert.equal(resolvePrimaryRuntime(member, null, entries[0]).agent, 'antigravity');
+    assert.deepEqual(resolvePrimaryRuntime(member, null, found), {
+      agent: 'codex', model: '', effort: '', source: 'live',
+    });
+    const native = { sessionId: 'thread-new', agent: 'codex' };
+    assert.equal(findPrimaryLive([native], 'chat-one', {
+      session_id: 'chat-one', adopted_native_id: 'thread-new',
+    }), native);
+    assert.equal(extractChatSessionId({ result: { outcome: {
+      kind: 'structured', orcaSessionId: 'orca_session_id:chat-one', sessionId: 'native',
+    } } }), 'chat-one');
+    assert.equal(extractChatSessionId({ outcome: { kind: 'terminal', orcaSessionId: 'terminal-a' } }), null);
+  });
+
+  test('provider switch, same-agent model changes and pending panel edits have distinct effects', () => {
+    const rec = { session_id: 'chat-one', provider: 'codex', model: 'model-b', effort: 'max' };
+    const drift = (m, r) => computeMemberConfigDrift(m, { sessionRecord: r }).model_drifted;
+    assert.equal(drift(member, rec), false);
+    assert.equal(drift(member, { ...rec, provider: 'antigravity' }), false);
+    const changed = { ...member, preferred_agent: 'codex', preferred_model: 'model-b', preferred_effort: 'max' };
+    assert.equal(drift(changed, null), true);
+    assert.equal(drift(changed, rec), false);
+    assert.equal(drift(changed, { ...rec, effort: 'low' }), true);
+    assert.equal(drift(changed, { ...rec, model: 'model-c' }), true);
+    assert.equal(resolvePrimaryRuntime(member, { ...rec, model: '', effort: '' }).model, '');
+    assert.equal(resolvePrimaryRuntime(member, { ...rec, model: '', effort: '' }).effort, '');
+    assert.equal(sessionDeliveryHold(null, 'blocked'), 'queued_for_human');
+    assert.equal(sessionDeliveryHold(null, 'waiting'), 'queued_for_human');
+    assert.equal(sessionDeliveryHold(null, 'working'), 'queued_while_working');
+    assert.equal(sessionDeliveryHold(null, 'done'), null);
+    assert.equal(computeMemberConfigDrift(member, {
+      sessionRecord: { ...rec, created_at_ms: 1000 }, latestMcpSourceMtimeMs: 5000,
+    }).mcp_drifted, true);
+  });
+
+  test('ignore stale native handles and pre-switch quota messages, including the same provider after a round trip', () => {
+    const switched = (handle, fence) => hydrateOrcaSessionRow({
+      session_id: 'chat-one', adopted_native_id: 'old',
+      record_json: JSON.stringify({
+        provider: 'codex', providerSwitchedAtFence: 3,
+        providerContextBoundary: { afterFence: 3, clearedAt: 100 },
+        providerHandleChain: [{ handle, mintedAtFence: fence }],
+      }),
+    });
+    assert.equal(switched({ agent: 'antigravity', nativeId: 'old' }, 1).adopted_native_id, null);
+    assert.equal(switched({ provider: 'codex', threadId: 'old' }, 1).adopted_native_id, null);
+    const rec = switched({ provider: 'codex', threadId: 'new' }, 4);
+    assert.equal(rec.adopted_native_id, 'new');
+    const cli = { lastAssistantMessage: 'Quota exceeded' };
+    const quota = { text: 'Quota exceeded', kind: 'error', owner_fence: 1, observed_at_ms: 50 };
+    const hasError = (tail) => detectSessionRuntimeAnomaly(currentSessionActivity(rec, cli, tail)).has_error;
+    assert.equal(hasError(quota), false);
+    assert.equal(hasError(null), false);
+    assert.equal(hasError({ ...quota, owner_fence: 4, observed_at_ms: 150 }), true);
+    assert.equal(hasError({ ...quota, owner_fence: 4, observed_at_ms: 150, context_clear: true }), false);
+  });
+
+  test('the same SQLite chat ID changes in place across Web, MCP, session list and delivery without rewriting presets', async () => {
+    const base = makeTempDir('team-hub-switch-');
+    const repo = path.join(base, 'app');
+    fs.mkdirSync(repo);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+      'commit', '-qm', 'init', '--allow-empty'], { cwd: repo });
+    const env = {
+      TEAM_HUB_HOME: path.join(base, 'hub'), ORCA_USER_DATA_PATH: base,
+      CODEX_HOME: base, CLAUDE_CONFIG_DIR: base, GEMINI_HOME: base, PATH: process.env.PATH,
+    };
+    const project = await provisionGitTeamProject({ repoPath: repo, templateId: 'lite_tool', env });
+    const role = 'pm';
+    const worktreePath = project.members.find((m) => m.role === role).worktree_path;
+    const sid = member.orca_chat_session_id;
+    const opts = { projectId: project.project_id, role, env };
+    await bindPrimaryChatSession({ ...opts, sessionId: sid, boundAgent: 'antigravity',
+      boundModel: 'model-a', boundEffort: 'high', boundMcpMtime: Date.now() });
+    const driver = await loadSqliteDriver();
+    const db = driver.open(path.join(base, 'agent-session-domain.db'));
+    db.exec(`
+      CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT, adopted_native_id TEXT);
+      CREATE TABLE agent_session_tabs(tab_id TEXT PRIMARY KEY, session_id TEXT);
+      CREATE TABLE journal_chat_state(session_id TEXT PRIMARY KEY, last_activity_at INTEGER);
+      CREATE TABLE journal_items(session_id TEXT, kind TEXT, message_role TEXT, signed_out INTEGER,
+        queue_failed_outcome TEXT, payload_json TEXT, hidden INTEGER, ordinal INTEGER,
+        sequence INTEGER, owner_fence INTEGER, context_clear INTEGER);
+      INSERT INTO agent_session_tabs VALUES ('pane-1','chat-one'), ('pane-2','chat-one');
+      INSERT INTO journal_items VALUES ('chat-one','error',NULL,0,NULL,'{}',0,1,1,1,0);
+    `);
+    const write = (extra) => db.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?,?,?)').run(
+      sid, JSON.stringify({ location: { workspaceId: 'repo::' + worktreePath }, ...extra }), 'new-thread'
+    );
+    const { server, url } = await startWebServer({ host: '127.0.0.1', port: 0, env });
+    try {
+      const web = async () => {
+        const res = await fetch(url + '/api/projects/' + project.project_id + '/board');
+        assert.equal(res.status, 200);
+        return (await res.json()).members.find((m) => m.role === role);
+      };
+      const read = () => getTeamStatus({ worktreePath, env });
+      const current = async () => compactTeamStatusForMcp(await read()).members.find((m) => m.role === role);
+      const staged = { agent: 'codex', options: { model: 'model-b', effort: 'max' } };
+      write({ provider: 'antigravity', options: { model: 'model-a', effort: 'high' }, stagedTargetSelection: staged });
+      assert.equal((await current()).agent, 'antigravity');
+      assert.equal((await web()).primary_session_info.staged_target.agent, 'codex');
+      const m = (await read()).members.find((x) => x.role === role);
+      assert.equal(sessionDeliveryHold(m.session_runtime, 'done'), 'queued_for_switch');
+      write({ provider: 'codex', options: staged.options, providerSwitchedAtFence: 3 });
+      const active = await current();
+      assert.equal(active.agent, 'codex');
+      assert.equal(active.model, 'model-b');
+      assert.equal(active.effort, 'max');
+      assert.equal(active.staged_target, undefined);
+      const board = await web();
+      assert.equal(board.primary_session_info.provider, 'codex');
+      assert.equal(board.primary_session_info.model, 'model-b');
+      assert.equal(board.primary_session_info.session_id, sid);
+      assert.equal(board.preferred_agent, 'antigravity');
+      assert.equal(board.session_bound_agent, 'antigravity');
+      assert.equal(board.config_drift.model_drifted, false);
+      const listed = await recordDecision({ action: 'list_members', worktreePath, env });
+      assert.equal(listed.members.find((x) => x.role === role).session_runtime.agent, 'codex');
+      assert.equal(listOrcaWorkspaceSessionRecords(worktreePath, { env }).length, 1);
+      const managed = await listManagedOrcaSessions({ scope: 'all', env });
+      assert.equal(managed.sessions.length, 1);
+      assert.equal(managed.sessions[0].provider, 'codex');
+      assert.equal(managed.sessions[0].can_delete, false);
+      assert.equal(lookupOrcaSessionTailStateBatch([sid], { env }).get(sid).owner_fence, 1);
+      write({ provider: 'codex', options: { model: 'model-c', effort: 'low' } });
+      assert.equal((await current()).model, 'model-c');
+      assert.equal((await web()).primary_session_info.effort, 'low');
+      write({ provider: 'codex' });
+      assert.equal((await current()).model, undefined);
+      assert.equal((await current()).effort, undefined);
+      await bindPrimaryChatSession({ ...opts, sessionId: sid, boundAgent: 'codex', boundModel: '', boundEffort: '' });
+      assert.equal((await web()).config_drift.model_drifted, false);
+      await updateMemberProfile({ ...opts, preferredAgent: 'claude' });
+      assert.equal((await web()).config_drift.model_drifted, true);
+      write({ provider: 'claude' });
+      assert.equal((await web()).config_drift.model_drifted, false);
+      const { db: ledger } = await getProjectDbForWorktree(worktreePath, { role, env });
+      const applied = (await read()).members.find((x) => x.role === role);
+      acknowledgeAppliedPreset(ledger, applied, applied.session_runtime);
+      write({ provider: 'codex' });
+      assert.equal((await web()).config_drift.model_drifted, false, 'a later chat switch must not replay an applied edit');
+      await updateMemberProfile({ ...opts, preferredAgent: 'antigravity' });
+      acknowledgeAppliedPreset(ledger, applied, applied.session_runtime);
+      assert.equal((await web()).config_drift.model_drifted, true, 'a concurrent preset edit must win');
+    } finally {
+      db.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test('worker retains staged/waiting deliveries and reuses the exact switched primary when ready', async () => {
+  const { base, worktrees, homeDir } = createSampleTeamRepo();
+  const cli = path.join(base, 'fake-orca.cjs');
+  const output = path.join(base, 'calls');
+  const state = path.join(base, 'state');
+  const role = 'codex_be';
+  const worktreePath = worktrees[role];
+  const sid = 'stable-chat';
+  const savedEnv = {
+    ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND,
+    ORCA_USER_DATA_PATH: process.env.ORCA_USER_DATA_PATH,
+    TEAM_HUB_HOME: process.env.TEAM_HUB_HOME,
+  };
+  fs.writeFileSync(cli, `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'list') {
+  const state = fs.readFileSync(${JSON.stringify(state)}, 'utf8');
+  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [
+    { orcaSessionId: 'stable-chat', agent: 'codex', kind: 'chat', state },
+    { orcaSessionId: 'unrelated', agent: 'claude', kind: 'chat', state: 'waiting' }
+  ] }}));
+} else {
+  fs.appendFileSync(${JSON.stringify(output)}, JSON.stringify(args) + '\\n');
+  if (args[0] !== 'orchestration' || args[1] !== 'send') process.exit(1);
+  if (fs.readFileSync(${JSON.stringify(state)}, 'utf8') === 'switching') {
+    process.stdout.write(JSON.stringify({ ok: false, error: { code: 'session_closed' } }));
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ ok: true, result: { id: 'receipt' } }));
+}
+`, { mode: 0o700 });
+  Object.assign(process.env, { ORCA_CLI_COMMAND: cli, ORCA_USER_DATA_PATH: base, TEAM_HUB_HOME: homeDir });
+  const driver = await loadSqliteDriver();
+  const orcaDb = driver.open(path.join(base, 'agent-session-domain.db'));
+  try {
+    const orca = { host: { has: () => false }, log() {} };
+    await bindWorktreeToRole({ worktreePath, role, orcaChatSessionId: sid, preferredAgent: 'antigravity' });
+    const { db, projectId } = await getProjectDbForWorktree(worktreePath, { role });
+    orcaDb.exec(`
+      CREATE TABLE agent_session_records(session_id TEXT, record_json TEXT, adopted_native_id TEXT);
+      CREATE TABLE agent_session_tabs(tab_id TEXT PRIMARY KEY, session_id TEXT);
+      CREATE TABLE journal_chat_state(session_id TEXT PRIMARY KEY, last_activity_at INTEGER);
+      INSERT INTO agent_session_records VALUES ('stable-chat', '{}', NULL);
+      INSERT INTO agent_session_tabs VALUES ('pane','stable-chat');
+    `);
+    const write = (rec) => orcaDb.prepare('UPDATE agent_session_records SET record_json = ?').run(JSON.stringify(rec));
+    runImmediateTransaction(db, (tx) => enqueuePendingDelivery(tx, { targetRole: role, body: 'unit test' }));
+    const deliver = () => deliverCoalescedBundleForRole(orca, {
+      db, projectId, role, bundle: coalesceQueuedDeliveriesForRole(listQueuedDeliveries(db, role)),
+    });
+    write({ provider: 'antigravity', stagedTargetSelection: { agent: 'codex' } });
+    fs.writeFileSync(state, 'done');
+    assert.equal((await deliver()).via, 'queued_for_switch');
+    write({ provider: 'codex', options: { model: 'new-model' } });
+    for (const status of ['waiting', 'blocked', 'working']) {
+      fs.writeFileSync(state, status);
+      assert.equal((await deliver()).woken, false);
+    }
+    assert.equal(listQueuedDeliveries(db).length, 1);
+    assert.equal(fs.existsSync(output), false);
+    fs.writeFileSync(state, 'switching');
+    assert.equal((await deliver()).via, 'retry_queued');
+    assert.equal(listQueuedDeliveries(db).length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(output, 'utf8'))[0], 'orchestration');
+    fs.unlinkSync(output);
+    fs.writeFileSync(state, 'done');
+    assert.equal((await deliver()).via, 'orchestration_send');
+    assert.equal(listQueuedDeliveries(db).length, 0);
+    const args = JSON.parse(fs.readFileSync(output, 'utf8'));
+    assert.deepEqual(args.slice(0, 2), ['orchestration', 'send']);
+    assert.equal(args[args.indexOf('--to') + 1], 'orca_session_id:' + sid);
+    runImmediateTransaction(db, (tx) => enqueuePendingDelivery(tx, { targetRole: role, body: 'rebind check' }));
+    const result = await deliverCoalescedBundleForRole(orca, {
+      db, projectId, role, bundle: coalesceQueuedDeliveriesForRole(listQueuedDeliveries(db, role)),
+      loadChats: async () => {
+        await bindPrimaryChatSession({ projectId, role, sessionId: 'orca_session_id:other-chat' });
+        return [];
+      },
+    });
+    assert.equal(result.via, 'queued_after_rebind');
+    assert.equal(listQueuedDeliveries(db).length, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), args);
+  } finally {
+    orcaDb.close();
+    for (const [key, previous] of Object.entries(savedEnv)) {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
 });
