@@ -2,29 +2,25 @@
 
 All notable changes to **Team-Hub** are documented in this file.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-29
 
-### 1.1.0-rc.2
+### Local security and privacy
 
-- Start with a Lead, PM and generalist. Assign a ready ticket to add a supported specialist and reuse their workspace on later requests.
-- Require an explicit decision scope on new MCP tickets. Hold consequential work for an owner choice in Orca. Approval is tied to the task and its assignment.
-- Turn repeated findings across three adjacent five-ticket reviews into proposals. PMs can adopt or revoke project checklist items. Only the owner can request a plan for changes to global rules, access, models or architecture.
-- Upgrade the local ledger to schema 6 and MCP to 1.5.0. Existing tasks keep their prior state.
+- Address the two blockers in [Orca directory review #1](https://github.com/pople5201/Orca-agent-team-hub/issues/1). The embedded Web Board starts on demand and generates a new random credential on each start. A one-time panel link expires after 60 seconds. API access requires authentication, including health and image requests. Cross-origin requests and query-string credentials are rejected.
+- Remove the HTTP endpoints for listing or deleting provider sessions and restarting MCP processes. Use the Orca panel for those actions. Standalone servers require `TEAM_HUB_TOKEN` and a loopback address.
+- Make external skills opt-in per destination. Installation and activation no longer copy skills. The panel can remove unmodified originals and protects custom files. The MCP launcher follows the active package, ignoring older launch targets and external overrides.
+- Document read-only Orca database access and the effects of user-initiated history cleanup in both installation guides.
 
+### Team workflow
 
-### Team model 1.1.0-rc.1
+- Start with a Lead, PM and generalist. Add specialists as tasks become ready. Existing teams keep their members.
+- Return each result to its originating Lead chat. Hold busy conversations and use an available same-project fallback if the original disappears. Follow in-place Orca model changes without rebinding.
+- Clarify requirements, split work into verifiable tickets and accept code, prototypes, research or price comparisons. Require `decision_scope` for new MCP tickets and an explicit owner decision for consequential work.
+- Review each batch of five completed tickets independently. Recurring issues in three consecutive batches can lead to reversible project checklist items. Only the owner can request plans for global rules, permissions, model or architecture changes.
 
-- Store Lead request origins and address the outbox per conversation. Validate worktrees, retain ambiguous deliveries and keep human decisions attached to the original chat.
-- Add concise role guides for requirement interviews, specs, ticket breakdown and independent retrospectives. Reuse one retrospective conversation per project after five new completions.
-- Support artifacts with verifiable references and review notes. Add a market, pricing and growth template.
-- Migrate existing ledgers to schema 5 without replaying historical completions. The MCP schema is now 1.4.0. Web Lead mode exposes only Lead tools.
-- Gate web returns on a registered conversation in the dedicated agent-owned ego-browser space. Hold drafts, busy windows and uncertain receipts.
+### Upgrading
 
-
-### Orca chat continuity
-- Follow the bound chat ID across in-place agent, model and effort changes in the sidebar, Web Board and MCP. Keep launch presets separate and avoid rotating a worker for a change already applied inside Orca.
-- Hold queued deliveries while a switch is pending or the primary chat is waiting for human input. Keep the original binding when an open chat briefly rejects mail during handover.
-- Deduplicate chats across panes, exclude terminal IDs from chat selection, and ignore stale native handles and pre-switch quota errors. Older Team-Hub databases gain an optional launch preset snapshot on first use.
+Back up the ledger and enable only one copy. Existing tasks keep their state during migration to schema 6. Reconnect older chats for MCP 1.5.0. The sidebar and health API now report the plugin manifest version.
 
 ## [1.0.3] - 2026-12-13
 

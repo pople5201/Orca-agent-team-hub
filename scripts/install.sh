@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Team-Hub: One-click test, validate, install Orca plugin + SKILL.md, and print setup guide.
+# Team-Hub: One-click test, validate, install Orca plugin, and print setup guide.
 # Cross-platform compatible with macOS (BSD) and Linux (no `sed -i`, no `readlink -f`).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -21,7 +21,7 @@ Options:
   --dev                     Load as an Orca development plugin (`orca plugin dev load`)
   --approve <fingerprint>   Pass explicit Orca approval fingerprint for trusted-worker plugin
   --restart-mcp             Send SIGTERM to older running team-hub MCP server.js processes
-  --skip-orca               Run tests, validation, and install SKILL.md only
+  --skip-orca               Run tests and set up the standalone MCP launcher
   -h, --help                Show this help
 EOF
 }
@@ -99,35 +99,8 @@ else
 fi
 
 echo ""
-echo "==> [4/5] Installing Team-Hub SKILL.md to local Agent Skills directories"
-SKILL_SRC="${PROJECT_DIR}/skills/team-hub/SKILL.md"
-if [[ ! -f "$SKILL_SRC" ]]; then
-  echo "[team-hub] ERROR: Missing ${SKILL_SRC}" >&2
-  exit 1
-fi
-
-install_skill_dir() {
-  local base_dir="$1"
-  local dest_dir="${base_dir}/team-hub"
-  mkdir -p "$dest_dir"
-  cp "$SKILL_SRC" "${dest_dir}/SKILL.md"
-  echo "    Installed skill -> ${dest_dir}/SKILL.md"
-}
-
-# Always install into standard Agent Skills home (`~/.agents/skills`)
-install_skill_dir "${HOME}/.agents/skills"
-
-# Sync into any existing CLI skill homes on this machine
-for cli_home in \
-  "${HOME}/.claude/skills" \
-  "${HOME}/.codex/skills" \
-  "${HOME}/.gemini/antigravity-cli/skills" \
-  "${HOME}/.gemini/config/skills"
-do
-  if [[ -d "$cli_home" ]]; then
-    install_skill_dir "$cli_home"
-  fi
-done
+echo "==> [4/5] Setting up the CLI and MCP launcher"
+echo "    External skills are optional. Use the Team-Hub panel to install or remove each file."
 
 # Install short `team-hub` CLI wrapper into ~/.local/bin if writable
 if [[ -f "${PROJECT_DIR}/scripts/team-hub-cli.sh" ]]; then
@@ -137,14 +110,16 @@ if [[ -f "${PROJECT_DIR}/scripts/team-hub-cli.sh" ]]; then
   echo "    Installed CLI   -> ${HOME}/.local/bin/team-hub"
 fi
 
-# Generate portable `~/.team-hub/mcp-entry.mjs` pointing to this repo's `src/mcp/server.js`
-# so `orca-plugin.json` stays 100% portable and git-clean across all machines.
-node --no-warnings -e "
+# Let Orca activate its installed copy before it changes the MCP target.
+# Only a standalone install should point the launcher at this checkout.
+if [[ "$SKIP_ORCA" == "1" || "$HAS_ORCA" == "0" ]]; then
+  node --no-warnings -e "
   import { pathToFileURL } from 'node:url';
   const mod = await import(pathToFileURL(process.argv[1]).href);
-  const res = mod.ensurePlugAndPlayBootstrap({ pluginRoot: process.argv[2], forceTarget: true, syncSkills: false });
+  const res = mod.ensurePlugAndPlayBootstrap({ pluginRoot: process.argv[2] });
   console.log('    Installed MCP   -> ' + res.mcp_entry_path + ' -> ' + res.mcp_target_path);
 " "${PROJECT_DIR}/src/core/catalog.js" "${PROJECT_DIR}"
+fi
 
 echo ""
 echo "==> [5/5] Installing Orca plugin"
@@ -210,7 +185,7 @@ CRON_DOC_ABS="${PROJECT_DIR}/docs/ORCA_CRON_PROMPT.md"
 
 echo ""
 echo "======================================================================"
-echo " Team-Hub Ready! (Plug-and-Play Setup Complete)"
+echo " Team-Hub setup"
 echo "======================================================================"
 if [[ -n "$ORCA_INSTALL_NOTE" ]]; then
   echo "[ACTION NEEDED] ${ORCA_INSTALL_NOTE}"
@@ -220,7 +195,7 @@ cat <<EOF
 Orca users (Zero extra config needed!):
   - Sidebar Panel : Open "Team-Hub" in Orca left sidebar (or run: orca plugin open pople5201.team-hub / local.team-hub)
   - MCP Server    : Auto-registered via portable ~/.team-hub/mcp-entry.mjs
-  - Web Board     : Auto-hosted at http://127.0.0.1:3888 while Orca is running
+  - Web Board     : Open from the sidebar for one-time access (loopback only)
   - Quick Start   : Click "+ 建项目" in the Team-Hub panel to scaffold a multi-role team!
 
 Standalone Claude Code / Codex / Cursor users (optional manual MCP snippet):
@@ -235,6 +210,6 @@ Standalone Claude Code / Codex / Cursor users (optional manual MCP snippet):
 
 CLI shortcuts:
   - Initialize worktrees manually : "${INIT_WT_ABS}" /path/to/your-repo
-  - Run standalone Web Board      : node --no-warnings "${DAEMON_ABS}"
+  - Run standalone Web Board (set TEAM_HUB_TOKEN first) : node --no-warnings "${DAEMON_ABS}"
   - 24h PM Automation template    : ${CRON_DOC_ABS}
 EOF

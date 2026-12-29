@@ -34,11 +34,11 @@ Team-Hub 快捷命令
 
 用法:
   team-hub init [仓库路径]    为指定 Git 仓库一键开启团队模式（生成 6 角色 Worktree）
-  team-hub board              打开 Orca 侧边栏看板 + 浏览器打开全屏 Web 看板 (127.0.0.1:3888)
+  team-hub board              打开 Orca 侧边栏，从面板获取一次性看板入口
   team-hub on                 开启 Agy 的 team-hub MCP（启用团队工具）
   team-hub off                关闭 Agy 的 team-hub MCP（彻底恢复纯单人模式）
   team-hub status             查看插件、MCP 与 Web 看板运行状态
-  team-hub daemon             前台独立启动 Web 看板服务（Orca 已打开时通常无需手动启动）
+  team-hub daemon             前台独立启动 Web 看板服务（需先设置 TEAM_HUB_TOKEN）
 EOF
 }
 
@@ -54,17 +54,7 @@ case "$cmd" in
 
   board)
     open_orca_plugin
-    if ! curl -fsS "${BOARD_URL}/api/health" >/dev/null 2>&1; then
-      echo "[team-hub] 启动本地 Web 看板后台进程 (${BOARD_URL})..."
-      nohup node --no-warnings "${PROJECT_DIR}/src/daemon/web-server.js" >/tmp/team-hub-daemon.log 2>&1 &
-      sleep 1
-    fi
-    echo "[team-hub] 看板地址: ${BOARD_URL}"
-    if command -v open >/dev/null 2>&1; then
-      open "${BOARD_URL}" >/dev/null 2>&1 || true
-    elif command -v xdg-open >/dev/null 2>&1; then
-      xdg-open "${BOARD_URL}" >/dev/null 2>&1 || true
-    fi
+    echo "[team-hub] 请在 Orca 的 Team-Hub 面板点击「打开全屏 Web 看板」。"
     ;;
 
   on)
@@ -102,11 +92,11 @@ case "$cmd" in
     fi
     echo ""
     echo "=== 本地 Web 看板 (${BOARD_URL}) ==="
-    if curl -fsS "${BOARD_URL}/api/health" 2>/dev/null; then
-      echo ""
-    else
-      echo "未运行（执行 team-hub board 可一键启动并打开）"
-    fi
+    case "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "${BOARD_URL}/api/health")" in
+      401) echo "需鉴权。请从 Orca 侧边栏打开。" ;;
+      000) echo "未运行。可从 Orca 侧边栏启动。" ;;
+      *) echo "端口有其他响应，请核对服务和版本。" ;;
+    esac
     ;;
 
   daemon)

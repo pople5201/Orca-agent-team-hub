@@ -8,7 +8,6 @@ import {
   discoverRuntimeCatalog,
   getLatestMcpSourceMtimeMs,
   inspectRunningMcpProcesses,
-  restartStaleMcpProcesses,
 } from '../core/catalog.js';
 import {
   computeMemberConfigDrift,
@@ -40,25 +39,24 @@ import {
   syncProjectDependencies,
   updateMemberProfile,
 } from '../core/provision.js';
-import {
-  bulkCleanClosedSessions,
-  listManagedOrcaSessions,
-  permanentlyDeleteClosedSession,
-} from '../core/session-manager.js';
 
 /**
  * Team-Hub Local HTTP Daemon & Zero-Build Multi-Project Interactive Board.
  *
  * Security & Ops guarantees:
- * - Supports `HOST` / `TEAM_HUB_HOST` (default `127.0.0.1`) & `PORT` / `TEAM_HUB_PORT` (default `3888`).
- * - Supports optional `TEAM_HUB_TOKEN` constant-time auth (headers + query param for <img>).
- * - Handles `OPTIONS` CORS preflight with `204` BEFORE authentication.
+ * - Loopback only. No cross-origin API access or ambient cookie credentials.
+ * - Standalone clients supply a bearer token. Embedded boards exchange a short-lived,
+ *   single-use fragment for an in-memory token on the same origin.
  * - Rejects malformed JSON POST payloads with `400` without crashing.
  * - `/api/artifact` verifies `fs.realpathSync` containment inside target repo worktrees
  *   and allows ONLY safe raster image extensions (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.avif`).
  * - All human board actions execute through `engine.js` (`actor_role="human"`, `actor_source="web_board"`).
  * - All DB dynamic strings in UI are HTML-escaped via `esc()`.
  */
+
+export const PLUGIN_VERSION = JSON.parse(
+  fs.readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8')
+).version;
 
 const ALLOWED_IMAGE_MIME = new Map([
   ['.png', 'image/png'],
@@ -407,6 +405,7 @@ const DASHBOARD_HTML = `<!doctype html>
     <div class="brand">
       <span class="brand-dot" id="healthDot"></span>
       <span>Team-Hub 多模型团队看板</span>
+      <span id="boardVersion" class="pill"></span>
       <span class="pill blue" id="driverPill">SQLite</span>
     </div>
     <div class="controls">
@@ -424,9 +423,9 @@ const DASHBOARD_HTML = `<!doctype html>
 
   <main>
     <section id="authBar" class="auth-bar" hidden>
-      <strong>需要访问令牌 (TEAM_HUB_TOKEN)：</strong>
-      <input id="tokenInput" type="password" placeholder="粘贴 TEAM_HUB_TOKEN" style="min-width:240px" />
-      <button id="saveTokenBtn" class="primary">保存并重新加载</button>
+      <strong>请从 Orca 侧边栏重新打开看板。独立运行时请在此输入访问令牌。</strong>
+      <input id="tokenInput" autocomplete="off" type="password" placeholder="粘贴 TEAM_HUB_TOKEN" style="min-width:240px" />
+      <button id="saveTokenBtn" class="primary">解锁看板</button>
     </section>
 
     <section class="roster" id="roster"></section>
@@ -449,14 +448,13 @@ const DASHBOARD_HTML = `<!doctype html>
   <div id="toast" class="toast" hidden></div>
 
   <script>
-    const urlParams = new URLSearchParams(window.location.search);
-    const initialUrlToken = urlParams.get('token');
-    if (initialUrlToken) {
-      try { sessionStorage.setItem('team_hub_token', initialUrlToken); } catch {}
-    }
+    // Drop legacy query credentials and consume the fragment before any network request.
+    let ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
+    if (location.search || location.hash) history.replaceState(null, '', location.pathname);
+    try { sessionStorage.removeItem('team_hub_token'); } catch {}
 
     const state = {
-      token: initialUrlToken || (function(){ try { return sessionStorage.getItem('team_hub_token') || ''; } catch { return ''; } })(),
+      token: '',
       projects: [],
       catalog: {
         agents: [
@@ -539,25 +537,33 @@ const DASHBOARD_HTML = `<!doctype html>
     }
 
     function buildArtifactUrl(projectId, filePath) {
-      let u = '/api/artifact?project_id=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(filePath);
-      if (state.token) u += '&token=' + encodeURIComponent(state.token);
-      return u;
+      return '/api/artifact?project_id=' + encodeURIComponent(projectId) + '&path=' + encodeURIComponent(filePath);
+    }
+
+    async function authorizedFetch(path, opts = {}) {
+      const headers = new Headers(opts.headers);
+      headers.set('Authorization', 'Bearer ' + state.token);
+      if (opts.body) headers.set('Content-Type', 'application/json');
+      return fetch(path, { ...opts, headers, mode: 'same-origin', redirect: 'error', credentials: 'omit' });
+    }
+
+    async function loadArtifact(img) {
+      const response = await authorizedFetch(img.dataset.artifact);
+      if (!response.ok) throw new Error('截图加载失败');
+      const blob = await response.blob();
+      if (!img.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      img.onload = img.onerror = () => URL.revokeObjectURL(url);
+      img.src = url;
     }
 
     async function api(urlPath, opts = {}) {
-      const headers = Object.assign({}, opts.headers || {});
-      if (state.token) {
-        headers['Authorization'] = 'Bearer ' + state.token;
-        headers['X-Team-Hub-Token'] = state.token;
-      }
-      if (opts.body && !headers['Content-Type']) {
-        headers['Content-Type'] = 'application/json';
-      }
-      const res = await fetch(urlPath, Object.assign({}, opts, { headers }));
+      const res = await authorizedFetch(urlPath, opts);
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
         document.getElementById('authBar').hidden = false;
-        throw new Error('鉴权失败（401）：请输入有效的 TEAM_HUB_TOKEN');
+        state.token = '';
+        throw new Error('看板未解锁。请重新从侧边栏打开，或检查独立服务的访问令牌。');
       }
       document.getElementById('authBar').hidden = true;
       if (!res.ok) throw new Error(data?.error?.message || res.statusText);
@@ -572,6 +578,7 @@ const DASHBOARD_HTML = `<!doctype html>
       ]);
       if (catalogRes) state.catalog = catalogRes;
       document.getElementById('healthDot').style.background = 'var(--green)';
+      document.getElementById('boardVersion').textContent = 'v' + health.version;
       document.getElementById('driverPill').textContent = health.driver || 'sqlite';
       document.getElementById('utcClock').textContent = 'UTC ' + (health.utc_now || '').slice(11, 19) + 'Z';
       state.projects = projRes.projects || [];
@@ -1211,7 +1218,7 @@ const DASHBOARD_HTML = `<!doctype html>
           ? '<div><strong>截图验收证据：</strong><div class="shot-grid">' +
               shots.map(s =>
                 '<div class="shot-item">' +
-                  '<img src="' + esc(buildArtifactUrl(state.projectId, s)) + '" alt="' + esc(s) + '" loading="lazy" />' +
+                  '<img data-artifact="' + esc(buildArtifactUrl(state.projectId, s)) + '" alt="' + esc(s) + '" loading="lazy" />' +
                   '<span class="mono muted">' + esc(s) + '</span>' +
                 '</div>'
               ).join('') +
@@ -1244,6 +1251,9 @@ const DASHBOARD_HTML = `<!doctype html>
         '<div style="margin-top:10px"><strong>验证证据 (JSON)：</strong><pre>' + esc(JSON.stringify(task.evidence || {}, null, 2)) + '</pre></div>';
 
       dlg.showModal();
+      for (const img of dlg.querySelectorAll('img[data-artifact]')) {
+        loadArtifact(img).catch(() => { img.alt = '截图加载失败'; });
+      }
       document.getElementById('closeDlgBtn').onclick = () => dlg.close();
 
       document.getElementById('dlgCommentBtn').onclick = async () => {
@@ -1358,7 +1368,7 @@ const DASHBOARD_HTML = `<!doctype html>
     });
     document.getElementById('saveTokenBtn').addEventListener('click', () => {
       state.token = document.getElementById('tokenInput').value.trim();
-      try { sessionStorage.setItem('team_hub_token', state.token); } catch {}
+      document.getElementById('tokenInput').value = '';
       loadProjects().catch(err => showToast(err.message, true));
     });
     document.getElementById('projectSelect').addEventListener('change', (e) => {
@@ -1404,7 +1414,26 @@ const DASHBOARD_HTML = `<!doctype html>
       });
     });
 
-    loadProjects().catch(err => {
+    async function unlockBoard() {
+      if (ticket) {
+        const pending = fetch('/auth/session', {
+          method: 'POST', headers: { Authorization: 'Bearer ' + ticket },
+          mode: 'same-origin', redirect: 'error', credentials: 'omit'
+        });
+        ticket = null;
+        const response = await pending;
+        if (!response.ok) throw new Error('一次性链接已失效，请从 Orca 侧边栏重新打开。');
+        state.token = (await response.json()).token;
+      }
+      if (!state.token) {
+        document.getElementById('authBar').hidden = false;
+        return;
+      }
+      await loadProjects();
+    }
+
+    unlockBoard().catch(err => {
+      document.getElementById('authBar').hidden = false;
       document.getElementById('healthDot').style.background = 'var(--red)';
       document.getElementById('tab-board').innerHTML = '<div class="empty">加载失败: ' + esc(err.message) + '</div>';
     });
@@ -1414,7 +1443,7 @@ const DASHBOARD_HTML = `<!doctype html>
         document.getElementById('taskDialog').open ||
         document.getElementById('provisionDialog').open ||
         document.getElementById('memberDialog').open;
-      if (!document.hidden && !anyDialogOpen) {
+      if (state.token && !document.hidden && !anyDialogOpen) {
         loadProjects().catch(() => {});
       }
     }, 4000);
@@ -1423,18 +1452,13 @@ const DASHBOARD_HTML = `<!doctype html>
 </html>
 `;
 
-function corsHeaders() {
-  return {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Team-Hub-Token',
-  };
-}
+// Only the bundled script may execute. Never embed a token in the public HTML.
+const scriptHash = crypto.createHash('sha256')
+  .update(DASHBOARD_HTML.match(/<script>([\s\S]*?)<\/script>/)[1]).digest('base64');
 
 function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
-    ...corsHeaders(),
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
@@ -1448,7 +1472,7 @@ function sendHtml(res, html) {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy':
-      "default-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:;",
+      `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob: data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`,
   });
   res.end(html);
 }
@@ -1460,18 +1484,20 @@ function constantTimeEquals(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function checkAuth(req, url, expectedToken) {
-  if (!expectedToken) return true;
-  const authHeader = String(req.headers.authorization || '').trim();
-  const bearer = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const xHeader = String(req.headers['x-team-hub-token'] || '').trim();
-  const queryToken = String(url.searchParams.get('token') || '').trim();
+function checkAuth(req, expectedToken) {
+  const auth = req.headers.authorization || '';
+  const token = /^Bearer /i.test(auth) ? auth.slice(7) : req.headers['x-team-hub-token'];
+  return Boolean(expectedToken && token && constantTimeEquals(token, expectedToken));
+}
 
-  const candidate = bearer || xHeader || queryToken;
-  if (!candidate) return false;
-  return constantTimeEquals(candidate, expectedToken);
+// Enforce the actual listening port, including ephemeral ports. Non-browser clients
+// may omit Origin and Fetch Metadata, but must still present the same credentials.
+function localOrigin(req) {
+  const port = req.socket.localPort;
+  const suffix = port === 80 ? '' : ':' + port;
+  const host = req.headers.host;
+  if (host !== '127.0.0.1' + suffix && host !== 'localhost' + suffix) return null;
+  return 'http://' + host;
 }
 
 async function parseJsonBody(req) {
@@ -1629,33 +1655,41 @@ function resolveSafeArtifact(projectId, requestedPath, env) {
   return { realTarget, mime, size: stat.size };
 }
 
-export function createWebServer({ env = process.env } = {}) {
-  const expectedToken = env && env.TEAM_HUB_TOKEN ? String(env.TEAM_HUB_TOKEN).trim() : '';
-
-  return http.createServer(async (req, res) => {
+export function createWebServer({ env = process.env, token = crypto.randomBytes(32).toString('hex') } = {}) {
+  const expectedToken = String(token || '').trim();
+  if (!expectedToken) throw new Error('A non-empty Web Board token is required.');
+  let ticket = null;
+  const server = http.createServer(async (req, res) => {
     try {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.setHeader('X-Frame-Options', 'DENY');
+      const origin = localOrigin(req);
+      const method = req.method;
       const url = new URL(req.url || '/', 'http://127.0.0.1');
-      const pathname = url.pathname;
-      const method = (req.method || 'GET').toUpperCase();
-
-      // Priority 1: Always allow CORS OPTIONS preflight with 204 BEFORE authentication
+      const { pathname } = url;
+      const isPage = method === 'GET' && (pathname === '/' || pathname === '/index.html');
+      const site = req.headers['sec-fetch-site'];
+      if (!origin || (req.headers.origin !== undefined && req.headers.origin !== origin) ||
+          (site !== undefined && site !== 'same-origin' && !(isPage && site === 'none'))) {
+        return sendJson(res, 403, { error: { code: 'FORBIDDEN', message: 'Same-origin requests only.' } });
+      }
       if (method === 'OPTIONS') {
-        res.writeHead(204, {
-          ...corsHeaders(),
-          'Access-Control-Max-Age': '600',
-        });
-        res.end();
-        return;
+        return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } });
       }
+      if (isPage) return sendHtml(res, DASHBOARD_HTML);
 
-      if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        return sendHtml(res, DASHBOARD_HTML);
+      if (method === 'POST' && pathname === '/auth/session') {
+        if (req.headers.origin !== origin || !ticket || Date.now() >= ticket.expires ||
+            !checkAuth(req, ticket.value)) {
+          return sendJson(res, 401, { error: { code: 'INVALID_TICKET' } });
+        }
+        ticket = null;
+        return sendJson(res, 200, { token: expectedToken });
       }
-
-      // Priority 2: Authenticate all /api/* routes when TEAM_HUB_TOKEN is configured
-      if (pathname.startsWith('/api/') && !checkAuth(req, url, expectedToken)) {
+      if (!checkAuth(req, expectedToken)) {
         return sendJson(res, 401, {
-          error: { code: 'UNAUTHORIZED', message: 'Valid TEAM_HUB_TOKEN is required.' },
+          error: { code: 'UNAUTHORIZED', message: 'Web Board authentication required.' },
         });
       }
 
@@ -1665,9 +1699,9 @@ export function createWebServer({ env = process.env } = {}) {
         return sendJson(res, 200, {
           ok: true,
           name: 'team-hub-daemon',
-          version: '1.0.0',
+          version: PLUGIN_VERSION,
           driver: driver.name,
-          auth_enabled: Boolean(expectedToken),
+          auth_enabled: true,
           utc_now: utcNow(),
           project_count: projects.length,
         });
@@ -1684,19 +1718,12 @@ export function createWebServer({ env = process.env } = {}) {
         return sendJson(res, 200, mcpStatus);
       }
 
-      if (method === 'POST' && pathname === '/api/mcp-restart-stale') {
-        await parseJsonBody(req);
-        const result = await restartStaleMcpProcesses({ env });
-        return sendJson(res, 200, result);
-      }
-
       if (method === 'GET' && pathname === '/api/artifact') {
         const projectId = url.searchParams.get('project_id') || '';
         const reqPath = url.searchParams.get('path') || '';
         const artifact = resolveSafeArtifact(projectId, reqPath, env);
         const bytes = fs.readFileSync(artifact.realTarget);
         res.writeHead(200, {
-          ...corsHeaders(),
           'Content-Type': artifact.mime,
           'Content-Length': String(bytes.length),
           'Cache-Control': 'no-store',
@@ -1705,38 +1732,6 @@ export function createWebServer({ env = process.env } = {}) {
         });
         res.end(bytes);
         return;
-      }
-
-      if (method === 'GET' && pathname === '/api/sessions') {
-        const projectId = url.searchParams.get('project_id') || null;
-        const scope = url.searchParams.get('scope') === 'all' ? 'all' : 'project';
-        const includeEmpty = url.searchParams.get('include_empty') === 'true';
-        const resData = await listManagedOrcaSessions({
-          projectId,
-          scope,
-          includeEmpty,
-          env,
-        });
-        return sendJson(res, 200, resData);
-      }
-
-      if (method === 'POST' && pathname === '/api/sessions/delete') {
-        const body = await parseJsonBody(req);
-        const resData = await permanentlyDeleteClosedSession({
-          sessionId: body.session_id,
-          env,
-        });
-        return sendJson(res, 200, resData);
-      }
-
-      if (method === 'POST' && pathname === '/api/sessions/bulk-clean') {
-        const body = await parseJsonBody(req);
-        const resData = await bulkCleanClosedSessions({
-          projectId: body.project_id || null,
-          scope: body.scope === 'all' ? 'all' : 'project',
-          env,
-        });
-        return sendJson(res, 200, resData);
       }
 
       if (method === 'GET' && pathname === '/api/projects') {
@@ -2035,6 +2030,15 @@ export function createWebServer({ env = process.env } = {}) {
       });
     }
   });
+  // Only the owning worker can issue links. Do not accept a destination URL
+  // from settings, reuse an occupied port or log a link.
+  server.issueBoardLink = () => {
+    const addr = server.address();
+    if (!addr || addr.address !== '127.0.0.1') throw new Error('Local Web Board is unavailable.');
+    ticket = { value: crypto.randomBytes(32).toString('hex'), expires: Date.now() + 60_000 };
+    return `http://127.0.0.1:${addr.port}/#ticket=${ticket.value}`;
+  };
+  return server;
 }
 
 export async function startWebServer({
@@ -2042,11 +2046,14 @@ export async function startWebServer({
   port,
   env = process.env,
 } = {}) {
-  const effectiveHost = host || env.HOST || env.TEAM_HUB_HOST || '127.0.0.1';
+  const bind = host || env.TEAM_HUB_HOST || env.HOST || '127.0.0.1';
+  if (!['localhost', '127.0.0.1'].includes(bind)) throw new Error('Web Board requires loopback.');
+  const effectiveHost = '127.0.0.1';
   const effectivePort =
     port !== undefined ? port : Number(env.PORT || env.TEAM_HUB_PORT || 3888);
 
-  const server = createWebServer({ env });
+  const { TEAM_HUB_TOKEN, ...boardEnv } = env;
+  const server = createWebServer({ env: boardEnv, token: TEAM_HUB_TOKEN?.trim() || undefined });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(effectivePort, effectiveHost, resolve);
@@ -2061,13 +2068,20 @@ export async function startWebServer({
 const isMain =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
+  if (!process.env.TEAM_HUB_TOKEN?.trim()) {
+    console.error('[team-hub-daemon] Set a private TEAM_HUB_TOKEN or open the Web Board from the Orca panel.');
+    process.exit(1);
+  }
   const portArgIdx = process.argv.indexOf('--port');
   const cliPort =
     portArgIdx >= 0 && process.argv[portArgIdx + 1]
       ? Number(process.argv[portArgIdx + 1])
       : undefined;
 
-  startWebServer(cliPort !== undefined ? { port: cliPort } : {}).catch((err) => {
+  // Child tools launched by the board must not inherit the standalone credential.
+  const env = { ...process.env };
+  delete process.env.TEAM_HUB_TOKEN;
+  startWebServer({ env, port: cliPort }).catch((err) => {
     console.error('[team-hub-daemon] Failed to start:', err.message);
     process.exit(1);
   });

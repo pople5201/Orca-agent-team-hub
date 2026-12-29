@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca%20Marketplace-pople5201.team--hub-4f46e5?style=flat-square" alt="Orca Plugins Marketplace" /></a>
+    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca-Listing%20status-4f46e5?style=flat-square" alt="Orca listing status" /></a>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -45,7 +45,7 @@ Team-Hub organizes Orca conversations into a small team. **You set the direction
 
 [Workflow and examples in Chinese](docs/team-decisions.md) · [Feedback](https://github.com/pople5201/Orca-agent-team-hub/issues)
 
-> These features are in the **1.1.0-rc.2 source candidate**. The v1.0.3 link below installs an older release. For the candidate, use the local source instructions.
+**[Download v1.1.0](https://github.com/pople5201/Orca-agent-team-hub/releases/tag/v1.1.0)** · [Install in Orca](#installation) · [Local data and permissions](#local-data-and-permissions)
 
 ---
 
@@ -61,7 +61,7 @@ Team-Hub organizes Orca conversations into a small team. **You set the direction
 
 ### 2. Full-Screen Local Web Dashboard (Obsidian Glass)
 
-Zero-build, dark Obsidian Glass local dashboard auto-hosted at `http://127.0.0.1:3888`:
+Open the full-screen Web Board from the sidebar. It starts on demand and listens on loopback only.
 
 <div align="center">
   <img src="docs/assets/web-board-demo.png" alt="Team-Hub Web Dashboard Preview" width="100%" />
@@ -69,7 +69,7 @@ Zero-build, dark Obsidian Glass local dashboard auto-hosted at `http://127.0.0.1
 
 ### Switching agents in the same Orca chat
 
-When Orca keeps the chat ID, you can switch the agent, model or reasoning effort without rebinding. The sidebar and Web Board show the current selection. Hover over the agent label to see the launch preset. Complete or cancel a pending switch in Orca. Deliveries stay queued during that transition and while the primary chat waits for human input. Bind a new chat explicitly if you want to replace the primary.
+When Orca keeps the chat ID, you can switch the agent, model or reasoning effort without rebinding. The sidebar and Web Board show the current selection. Hover over the agent label to see the launch preset. Complete or cancel a pending switch in Orca. Deliveries stay queued during that transition and while the primary chat waits for human input. PMs and workers can explicitly replace their primary chat. Lead chats can coexist.
 
 Compact `team_status` reports the current `agent`, `model` and `effort`. Full status and `decision_record(action="list_members")` expose `session_runtime`, with a separate `staged_target` for pending changes. The `preferred_*` fields remain launch presets. If session metadata is unavailable, Team-Hub falls back to the binding snapshot or preset.
 
@@ -83,8 +83,8 @@ Compact `team_status` reports the current `agent`, `model` and `effort`. Full st
 | **Role boundary drift & self-review** | Soft prompt instructions only | **3-tier authoritative identity chain (`.agent-role` > branch > env)** enforced inside MCP; `cross_review` hard-blocks self-review |
 | **Crashes, stalls & infinite retry burn** | Ephemeral chat memory | **SQLite WAL atomic ledger + TTL lease sweep + `max_retries` circuit breaker** escalating to `NEEDS_LEAD` |
 | **Repeating previously rejected designs** | Re-explaining history every chat | Persistent **`VETO` decision ledger & per-role memory cards** injected automatically on `task_claim` |
-| **Runaway window/tab spawning** | Spawns a new session on every ping | **Single primary session reuse + coalesced `pending_deliveries` queue** drained cleanly when target goes idle |
-| **Painful setup & native build failures** | Manual config editing & C++ sqlite builds | **Zero npm dependencies (Node 22 built-in `node:sqlite`) + portable `~/.team-hub/mcp-entry.mjs` + auto-synced `SKILL.md`** |
+| **Runaway window/tab spawning** | Spawns a new session on every ping | **Per-chat Lead replies, PM and worker chat reuse, and a `pending_deliveries` queue** drained cleanly when target goes idle |
+| **Painful setup & native build failures** | Manual config editing & C++ sqlite builds | **Zero npm dependencies (Node 22 built-in `node:sqlite`) + portable `~/.team-hub/mcp-entry.mjs` + optional `SKILL.md`** |
 
 ---
 
@@ -131,38 +131,40 @@ flowchart LR
 | Capability | Orca Plugin Mode (Primary · Full) | Without Orca (Lite · Ledger Only) |
 | :--- | :---: | :---: |
 | SQLite WAL ledger + 11 Stdio MCP tools | ✅ | ✅ |
-| Full-screen local Web Board (`127.0.0.1:3888`) | ✅ Auto-hosted | ✅ Manual `npm run daemon` |
+| Full-screen local Web Board (`127.0.0.1:3888`) | ✅ Open from the panel | ✅ Set a token and run `npm run daemon` |
 | Orca sidebar panel + auto worktree hierarchy grouping | ✅ | ❌ |
 | ~2s handoff auto-wake, per-request Lead replies and PM/worker chat reuse | ✅ | ❌ (manual handoffs) |
 | Live Agent/model discovery + unified session manager | ✅ | ❌ |
 
-### Option A · Install the older v1.0.3 release
+### Option A · Install v1.1.0 in Orca
 
-1. Open **Orca → Settings → Plugins** (`⌘⌥X`):
-   - **Community Marketplace**: Search **`Team-Hub`** ([orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)) and click **Review & Install**;
-   - **Or install immediately from Git URL**: Click **`+ Add Plugin` → `From a Git URL…`** and paste:
-     ```text
-     https://github.com/pople5201/Orca-agent-team-hub#v1.0.3
-     ```
-2. Approve capabilities and enable. On activation, Team-Hub automatically bootstraps `~/.team-hub/mcp-entry.mjs`, syncs `SKILL.md` to your local CLI skill homes, and hosts the full-screen Web Board at `http://127.0.0.1:3888`.
-3. Open **Team-Hub** in Orca's sidebar and click **`+ 建项目`** to scaffold a multi-role team on any Git repo!
+1. In **Settings → Plugins → Add Plugin → From a Git URL**, paste the following address.
 
-### Option B: Install from Local Source into Orca (For Contributors / Dev)
+   ```text
+   https://github.com/pople5201/Orca-agent-team-hub#v1.1.0
+   ```
+
+2. Review the publisher `pople5201`, version and permissions. Enable Team-Hub and check for `v1.1.0` in the sidebar.
+3. Start a new project with the core team template or continue with your existing roles.
+
+Back up the ledger and disable duplicate copies before upgrading to schema 6. Reconnect older MCP clients if needed. Git installation works independently of the [Orca listing status](https://orca.dev/plugins/pople5201/orca-agent-team-hub).
+
+### Option B · Install from the tagged source
 
 ```bash
-git clone https://github.com/pople5201/Orca-agent-team-hub.git
+git clone --branch v1.1.0 --depth 1 https://github.com/pople5201/Orca-agent-team-hub.git
 cd Orca-agent-team-hub
 ./scripts/install.sh
 ```
 
-This single script runs the test suite, generates the portable `~/.team-hub/mcp-entry.mjs` launcher, syncs `SKILL.md` to your local agent skill homes, registers the Orca v2 plugin, and hosts the local Web Board at `http://127.0.0.1:3888`.
+The script runs the tests, sets up the CLI and MCP launcher, and requests Orca installation. It leaves external skills untouched.
 
 ### Option C: Ledger + Web Board Only (Without Orca · Lite Mode)
 
 If you don't use Orca yet, you can still attach the underlying Stdio MCP ledger to Claude Code / Codex / Cursor and run the local Web Board manually (**note: sidebar UI, auto-wake, and session management are Orca-only**):
 
 ```bash
-git clone https://github.com/pople5201/Orca-agent-team-hub.git
+git clone --branch v1.1.0 --depth 1 https://github.com/pople5201/Orca-agent-team-hub.git
 cd Orca-agent-team-hub
 ./scripts/install.sh --skip-orca
 ```
@@ -180,12 +182,14 @@ Add one global Stdio MCP server to your agent client:
 }
 ```
 
-Then initialize worktrees and launch the dashboard:
+Initialize worktrees with `./scripts/init-worktrees.sh /path/to/your-git-repo`. For the standalone board, set a private `TEAM_HUB_TOKEN` in the launching shell. Use a credential manager to generate 32 random bytes. Run `npm run daemon` and enter that token on `http://127.0.0.1:3888`. Keep it out of URLs.
 
-```bash
-./scripts/init-worktrees.sh /path/to/your-git-repo
-npm run daemon
-```
+## Local data and permissions
+
+- The embedded board starts on demand. It uses a fresh secret per run and only the most recent one-time link is valid for 60 seconds. The browser keeps its bearer credential in memory. Reopen from the panel after a refresh. Standalone API clients send `Authorization: Bearer <token>`. Cross-origin calls are blocked. The board has no HTTP routes to list or remove provider sessions or restart MCP processes.
+- In **外部技能** in the panel, choose each destination explicitly. Team-Hub can install `team-hub/SKILL.md` under `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity-cli/skills` or `~/.gemini/config/skills`. Other projects using that agent can then read it. Remove unchanged originals here before uninstalling. Custom edits and symlinks are protected.
+- The trusted worker runs Node code as your OS user. It points `~/.team-hub/mcp-entry.mjs` at the active package's `src/mcp/server.js`.
+- Team-Hub opens Orca's `agent-session-domain.db` read-only for workspace, model, tab and session metadata. We plan to migrate to the official Host API when it exposes these fields. Session management matches local provider files. Confirming single or bulk cleanup in the Orca panel permanently removes the selected closed histories under `~/.gemini/antigravity-cli` (including associated artifacts), `~/.claude/projects`, `~/.codex/sessions` or configured account directories. Check scope and back up first.
 
 ---
 

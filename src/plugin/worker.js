@@ -96,7 +96,8 @@ import { isGate, SPECIALISTS } from '../core/governance.js';
 import { roleGuide } from '../core/playbooks.js';
 import { getTemplate } from '../core/templates.js';
 import { applyProjectWorktreeLayout } from '../core/worktree-layout.js';
-import { createWebServer } from '../daemon/web-server.js';
+import { changeSkillFile, listSkillTargets } from '../core/skill-files.js';
+import { createWebServer, PLUGIN_VERSION } from '../daemon/web-server.js';
 
 /**
  * Team-Hub Orca v2 Plugin Worker (`execution: "trusted-worker"`).
@@ -207,7 +208,7 @@ function canonPath(p) {
 
 async function readPluginSettings(orca) {
   const defaults = {
-    autoStartWebBoard: true,
+    autoStartWebBoard: false,
     autoWakeOnHandoff: true,
     webBoardUrl: 'http://127.0.0.1:3888',
     refreshIntervalSec: 15,
@@ -240,36 +241,24 @@ async function readPluginSettings(orca) {
   }
 }
 
-async function ensureEmbeddedWebBoard(orca, settings) {
-  if (!settings.autoStartWebBoard || embeddedWebServer) return;
-  let host = '127.0.0.1';
-  let port = 3888;
-  try {
-    const parsed = new URL(settings.webBoardUrl);
-    if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
-      host = '127.0.0.1';
-    }
-    if (parsed.port) port = Number(parsed.port);
-  } catch {
-    // keep safe loopback defaults
+// Only use a server we own. An unrelated process listening on the selected
+// port must never receive a launch ticket or be opened as the dashboard.
+async function ensureEmbeddedWebBoard(settings) {
+  if (embeddedWebServer?.listening) return embeddedWebServer;
+  const parsed = new URL(settings.webBoardUrl);
+  if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(parsed.hostname) ||
+      parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    throw new Error('请将看板地址设为本机地址，例如 http://127.0.0.1:3888');
   }
-
+  const port = Number(parsed.port || 80);
+  // createWebServer generates a fresh 256-bit token, ignoring inherited credentials.
   const server = createWebServer();
-  await new Promise((resolve) => {
-    server.once('error', (err) => {
-      if (err && err.code === 'EADDRINUSE') {
-        orca.log(`Web board already listening on http://${host}:${port}; reusing existing instance.`);
-      } else {
-        orca.log(`Embedded web board could not start: ${err.message}`);
-      }
-      resolve();
-    });
-    server.listen(port, host, () => {
-      embeddedWebServer = server;
-      orca.log(`Embedded web board listening on http://${host}:${port}`);
-      resolve();
-    });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', resolve);
   });
+  embeddedWebServer = server;
+  return server;
 }
 
 async function listOrcaLocalGitProjects(orca) {
@@ -508,7 +497,7 @@ async function buildProjectsOverview(orca) {
     utc_now: utcNow(),
     focused_workspace: focused,
     focused_project_id: focused?.projectId || null,
-    web_board_url: settings.webBoardUrl,
+    plugin_version: PLUGIN_VERSION,
     auto_wake_enabled: settings.autoWakeOnHandoff,
     auto_push_to_web: webPrefs.auto_push_to_web,
     pending_human_decisions: pendingHumanDecisions,
@@ -2364,14 +2353,21 @@ export default async function activate(orca) {
   try {
     const boot = ensurePlugAndPlayBootstrap();
     changedRuntime = boot.mcp_entry_updated;
-    if (boot.mcp_entry_updated || boot.synced_skills.length > 0) {
-      orca.log(
-        `Plug-and-play bootstrap ready: mcp=${boot.mcp_target_path}, skills_updated=${boot.synced_skills.length}`
-      );
-    }
+    if (changedRuntime) orca.log('MCP entry updated for the active plugin.');
   } catch (err) {
     orca.log(`Plug-and-play bootstrap warning: ${err.message}`);
   }
+
+  disposables.push(
+    orca.panels.handle('team-hub.openBoard', async () => {
+      const server = await ensureEmbeddedWebBoard(await readPluginSettings(orca));
+      return { url: server.issueBoardLink() };
+    }),
+    orca.panels.handle('team-hub.skillTargets', async () => listSkillTargets()),
+    orca.panels.handle('team-hub.changeSkill', async input =>
+      changeSkillFile(input?.id, input?.action)
+    )
+  );
 
   disposables.push(
     orca.panels.handle('team-hub.projects', async () => buildProjectsOverview(orca))
@@ -4276,7 +4272,10 @@ export default async function activate(orca) {
   );
 
   const settings = await readPluginSettings(orca);
-  await ensureEmbeddedWebBoard(orca, settings);
+  if (settings.autoStartWebBoard) {
+    try { await ensureEmbeddedWebBoard(settings); }
+    catch (err) { orca.log(`Web Board unavailable: ${err.code || 'invalid configuration'}`); }
+  }
   await refreshStatusBar(orca);
   void discoverRuntimeCatalog()
     .then(() => {

@@ -1,6 +1,6 @@
 {
   "name": "team-hub",
-  "version": "1.1.0-rc.2",
+  "version": "1.1.0",
   "description": "Organize Orca chats into an AI team. Start with a small core, bring in specialists as work is assigned, and send results back to the conversation that asked.",
   "type": "module",
   "engines": {

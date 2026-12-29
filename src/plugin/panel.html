@@ -305,7 +305,7 @@
   <body>
     <div class="stack">
       <div class="between">
-        <span class="title">Team-Hub 团队编排</span>
+        <span class="title">Team-Hub <span class="mono muted" id="pluginVersion"></span></span>
         <div class="row">
           <button id="newProjBtn" class="primary sm">+ 建项目</button>
           <button id="sweepBtn" class="sm" title="回收超时 UTC 租约">回收</button>
@@ -348,6 +348,12 @@
 
       <div id="content" class="stack"></div>
 
+      <details id="skillManager" class="card">
+        <summary style="cursor:pointer">外部技能 · 按需安装与移除</summary>
+        <p class="muted">安装后，该工具的其他项目也能读取团队指引。每次只处理下方选中的文件，插件不会自动更新或删除它。卸载插件前可在此移除原件。</p>
+        <div id="skillFiles" class="stack" aria-live="polite"></div>
+      </details>
+
       <div class="between" style="padding-top:4px;border-top:1px solid var(--orca-border)">
         <span class="mono muted" id="utcLabel">UTC --</span>
         <button id="openWebBtn" class="primary sm">打开全屏 Web 看板</button>
@@ -381,7 +387,6 @@
         focusedWorkspace: null,
         selectedProjectId: null,
         board: null,
-        webBoardUrl: 'http://127.0.0.1:3888',
         autoWakeEnabled: true,
         autoPushToWeb: true,
         pendingHumanDecisions: [],
@@ -1175,7 +1180,7 @@
           document.getElementById('worktreeLayoutActions').hidden = !ui.orcaProjects.some(project => project.team_project_id);
           if (overview.catalog) ui.catalog = overview.catalog;
           ui.focusedWorkspace = overview.focused_workspace || null;
-          ui.webBoardUrl = overview.web_board_url || 'http://127.0.0.1:3888';
+          document.getElementById('pluginVersion').textContent = 'v' + overview.plugin_version;
           ui.autoWakeEnabled = overview.auto_wake_enabled !== false;
           ui.autoPushToWeb = overview.auto_push_to_web !== false;
           ui.pendingHumanDecisions = overview.pending_human_decisions || [];
@@ -2996,10 +3001,45 @@
         showNotice('已完成超时租约回收');
         await loadAll();
       });
-      document.getElementById('openWebBtn').addEventListener('click', async () => {
-        if (orca.shell && typeof orca.shell.openExternal === 'function') {
-          await orca.shell.openExternal(ui.webBoardUrl);
-        }
+      function renderSkillFiles(files) {
+        const container = document.getElementById('skillFiles');
+        const labels = { installed: '已安装', previous: '旧版原件', absent: '未安装', protected: '已修改或链接路径，保留文件' };
+        container.innerHTML = files.map(file => {
+          const action = file.status === 'absent' ? 'install' : 'remove';
+          return '<div class="between"><div style="min-width:0;overflow-wrap:anywhere"><div class="mono">' +
+            esc(file.file) + '</div><span class="muted">' + esc(labels[file.status]) + '</span></div>' +
+            (file.status === 'protected' ? '' : '<button class="sm" style="flex-shrink:0" data-skill="' +
+              esc(file.id) + '" data-action="' + action + '">' + (action === 'install' ? '安装' : '移除原件') + '</button>') +
+            '</div>';
+        }).join('');
+      }
+      document.getElementById('skillManager').addEventListener('toggle', async event => {
+        if (!event.target.open) return;
+        try { renderSkillFiles(await orca.plugin.request('team-hub.skillTargets', {})); }
+        catch (err) { showNotice(err.message, true); }
+      });
+      document.getElementById('skillFiles').addEventListener('click', async event => {
+        const btn = event.target.closest('button[data-skill]');
+        if (!btn || btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const action = btn.dataset.action;
+          renderSkillFiles(await orca.plugin.request('team-hub.changeSkill', { id: btn.dataset.skill, action }));
+          showNotice(action === 'install' ? '已安装所选技能' : '已移除所选技能原件');
+        } catch (err) { showNotice(err.message, true); }
+        finally { btn.disabled = false; }
+      });
+      document.getElementById('openWebBtn').addEventListener('click', async event => {
+        const btn = event.currentTarget;
+        btn.disabled = true;
+        try {
+          if (!orca.shell?.openExternal) throw new Error('请在 Orca 桌面端打开看板。');
+          const { url } = await orca.plugin.request('team-hub.openBoard', {});
+          const result = await orca.shell.openExternal(url);
+          if (!result.opened) showNotice('未打开看板，可重新点击获取一次性链接。');
+        } catch {
+          showNotice('无法打开本地看板，请检查插件的本机地址、端口占用和 Orca 打开链接权限。', true);
+        } finally { btn.disabled = false; }
       });
       document.querySelectorAll('.tab').forEach(btn => {
         btn.addEventListener('click', () => {

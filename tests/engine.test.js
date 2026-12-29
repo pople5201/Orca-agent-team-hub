@@ -93,6 +93,7 @@ import {
 } from '../src/core/session-manager.js';
 import { resolveIdentity } from '../src/core/identity.js';
 import { applyOrcaWorktreeLayout } from '../src/core/worktree-layout.js';
+import { changeSkillFile, listSkillTargets } from '../src/core/skill-files.js';
 import { startWebServer } from '../src/daemon/web-server.js';
 import { TOOLS } from '../src/mcp/server.js';
 import { deliverCoalescedBundleForRole } from '../src/plugin/worker.js';
@@ -113,6 +114,30 @@ function makeTempDir(prefix = 'team-hub-test-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+// Exercise the same one-time handoff used by the sidebar for every integration test.
+async function openTestBoard(env) {
+  const { server, url } = await startWebServer({ host: '127.0.0.1', port: 0, env: { ...env, TEAM_HUB_TOKEN: '' } });
+  try {
+    const response = await exchangeLink(server.issueBoardLink());
+    assert.equal(response.status, 200);
+    const { token } = await response.json();
+    return { server, url, fetch: (path, opts = {}) => fetch(path, {
+      ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + token },
+    }) };
+  } catch (err) {
+    server.close();
+    throw err;
+  }
+}
+
+function exchangeLink(link, origin = new URL(link).origin) {
+  const target = new URL(link);
+  const ticket = new URLSearchParams(target.hash.slice(1)).get('ticket');
+  return fetch(target.origin + '/auth/session', {
+    method: 'POST', headers: { Origin: origin, Authorization: 'Bearer ' + ticket },
+  });
 }
 
 function createSampleTeamRepo() {
@@ -300,6 +325,21 @@ describe('1. Engineering hard constraints & manifest invariants', () => {
       false,
       'saveMemberForm must never emit undefined object properties (rejected by Orca z.json() IPC validator)'
     );
+  });
+
+  test('the manifest, package, changelog and both install guides ship the same version', () => {
+    const read = file => fs.readFileSync(path.join(PROJECT_ROOT, file), 'utf8');
+    const manifest = JSON.parse(read('orca-plugin.json'));
+    const { version } = manifest;
+    assert.equal(JSON.parse(read('package.json')).version, version);
+    assert.equal(manifest.contributes.settings.find(x => x.key === 'autoStartWebBoard').default, false);
+    assert.ok(read('CHANGELOG.md').includes(`## [${version}] - `));
+    for (const file of ['README.md', 'README.en.md']) {
+      const guide = read(file);
+      const pins = [...guide.matchAll(/Orca-agent-team-hub#(v[\w.-]+)/g)].map(m => m[1]);
+      assert.deepEqual(pins, ['v' + version], file);
+      assert.ok(guide.includes('/releases/tag/v' + version), file);
+    }
   });
 
   test('orca-plugin.json strictly follows v2 schema rules and avoids reserved identifiers', () => {
@@ -1185,7 +1225,7 @@ describe('7. Real Stdio MCP subprocess & Local HTTP Web Board integration', () =
     await getTeamStatus({ worktreePath: worktrees.lead, env });
     const loc = resolveProjectLocation(worktrees.lead);
 
-    const { server, url } = await startWebServer({ host: '127.0.0.1', port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       const htmlRes = await fetch(`${url}/`);
       assert.equal(htmlRes.status, 200);
@@ -1195,6 +1235,8 @@ describe('7. Real Stdio MCP subprocess & Local HTTP Web Board integration', () =
       const healthRes = await fetch(`${url}/api/health`);
       const health = await healthRes.json();
       assert.equal(health.ok, true);
+      assert.equal(health.auth_enabled, true);
+      assert.equal(health.version, JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'orca-plugin.json'))).version);
       assert.match(health.utc_now, UTC_ISO_RE);
 
       const projRes = await fetch(`${url}/api/projects`);
@@ -1452,8 +1494,154 @@ describe('8. MCP protocol edge cases, escape hatches, zero-amnesia recovery & hu
   });
 });
 
-describe('9. Web Board & Orca Panel interactive human ops, TEAM_HUB_TOKEN auth, CORS OPTIONS 204 & /api/artifact security', () => {
-  test('enforces TEAM_HUB_TOKEN auth, OPTIONS 204 preflight, malformed JSON 400, human state transitions & /api/artifact traversal defense', async () => {
+test('Orca activation leaves skills untouched and only issues links for a listener it owns', () => {
+  const home = makeTempDir();
+  const code = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import http from 'node:http';
+    import activate, { deactivate } from './src/plugin/worker.js';
+    const methods = new Map();
+    const logs = [];
+    const blocker = http.createServer();
+    await new Promise(resolve => blocker.listen(0, '127.0.0.1', resolve));
+    const settings = { webBoardUrl: 'http://127.0.0.1:' + blocker.address().port, autoWakeOnHandoff: false };
+    const request = (name, input) => methods.get('team-hub.' + name)(input);
+    try {
+      await activate({
+        host: { has: n => n === 'settings.get', call: async () => ({ settings }) },
+        log: msg => logs.push(msg), events: { on() {} }, commands: { register() {} },
+        panels: { post() {}, handle(name, fn) { methods.set(name, fn); } },
+      });
+      const files = await request('skillTargets');
+      assert.equal(files.length, 5);
+      assert.ok(files.every(item => item.status === 'absent'));
+      assert.ok(!fs.existsSync(process.env.HOME + '/.agents'));
+      assert.ok(!logs.some(msg => msg.includes('EADDRINUSE')));
+      await assert.rejects(request('openBoard'), { code: 'EADDRINUSE' });
+      settings.webBoardUrl = 'https://example.org/';
+      await assert.rejects(request('openBoard'));
+      settings.webBoardUrl = 'http://127.0.0.1:0';
+      const { url } = await request('openBoard');
+      assert.equal(new URL(url).hostname, '127.0.0.1');
+      assert.ok(new URL(url).hash.startsWith('#ticket='));
+      assert.ok(!logs.some(msg => msg.includes('ticket=')));
+      const endpoint = new URL('/api/health', url);
+      const auth = { Authorization: 'Bearer ' + process.env.TEAM_HUB_TOKEN };
+      assert.equal((await fetch(endpoint, { headers: auth })).status, 401);
+      const install = await request('changeSkill', { id: 'codex', action: 'install' });
+      assert.equal(install.filter(file => file.status === 'installed').length, 1);
+      const remove = await request('changeSkill', { id: 'codex', action: 'remove' });
+      assert.ok(remove.every(file => file.status === 'absent'));
+    } finally {
+      blocker.close();
+      await deactivate();
+    }
+  `;
+  execFileSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', code], {
+    cwd: PROJECT_ROOT, timeout: 20000, stdio: 'pipe',
+    env: { ...process.env, HOME: home, TEAM_HUB_HOME: path.join(home, '.team-hub'),
+      ORCA_USER_DATA_PATH: home, ORCA_CLI_COMMAND: '/usr/bin/false', TEAM_HUB_TOKEN: 'not-the-embedded-token' },
+  });
+});
+
+test('external skills require per-target consent and protect edits, links and unrelated files', () => {
+  const home = makeTempDir();
+  assert.equal(listSkillTargets(home).length, 5);
+  assert.deepEqual(fs.readdirSync(home), []);
+  const file = path.join(home, '.codex/skills/team-hub/SKILL.md');
+  const status = () => listSkillTargets(home).find(t => t.id === 'codex').status;
+  assert.throws(() => changeSkillFile('../other', 'install', home));
+  assert.throws(() => changeSkillFile('codex', 'update', home));
+  assert.equal(status(), 'absent');
+  changeSkillFile('codex', 'install', home);
+  assert.equal(status(), 'installed');
+  assert.deepEqual(fs.readdirSync(home), ['.codex']);
+  const note = path.join(path.dirname(file), 'keep.md');
+  fs.writeFileSync(note, 'notes');
+  changeSkillFile('codex', 'remove', home);
+  assert.equal(status(), 'absent');
+  assert.equal(fs.readFileSync(note, 'utf8'), 'notes');
+  changeSkillFile('codex', 'install', home);
+  fs.writeFileSync(file, 'my own instructions');
+  assert.equal(status(), 'protected');
+  for (const action of ['install', 'remove']) assert.throws(() => changeSkillFile('codex', action, home));
+  assert.equal(fs.readFileSync(file, 'utf8'), 'my own instructions');
+  fs.unlinkSync(file);
+  fs.symlinkSync(note, file);
+  fs.symlinkSync(path.dirname(file), path.join(home, '.agents'));
+  for (const id of ['codex', 'agents']) {
+    assert.throws(() => changeSkillFile(id, 'install', home));
+    assert.throws(() => changeSkillFile(id, 'remove', home));
+  }
+  assert.equal(fs.readFileSync(note, 'utf8'), 'notes');
+});
+
+test('default board denies anonymous access, cross-site requests and replayed or expired launch links', async t => {
+  const env = { TEAM_HUB_HOME: makeTempDir() };
+  await assert.rejects(startWebServer({ host: '0.0.0.0', port: 0, env }), /loopback/);
+  const { server, url } = await startWebServer({ port: 0, env });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const page = await fetch(url);
+  const html = await page.text();
+  const { Script } = await import('node:vm');
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  new Script(script);
+  assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.doesNotMatch(html, /&token=|sessionStorage\.setItem/);
+  for (const [method, path] of [
+    ['GET', '/health'], ['GET', '/projects'], ['GET', '/artifact'], ['GET', '/sessions'],
+    ['POST', '/projects/provision'], ['POST', '/sessions/delete'], ['POST', '/sessions/bulk-clean'],
+    ['POST', '/mcp-restart-stale'], ['DELETE', '/projects/unknown'],
+  ]) {
+    const res = await fetch(url + '/api' + path, { method });
+    assert.equal(res.status, 401, path);
+    assert.equal(res.headers.has('access-control-allow-origin'), false);
+  }
+  const link = server.issueBoardLink();
+  const ticket = new URLSearchParams(new URL(link).hash.slice(1)).get('ticket');
+  assert.match(ticket, /^[0-9a-f]{64}$/);
+  assert.equal(html.includes(ticket), false);
+  assert.equal((await exchangeLink(link, 'https://example.org')).status, 403);
+  const response = await exchangeLink(link);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const { token } = await response.json();
+  assert.match(token, /^[0-9a-f]{64}$/);
+  assert.notEqual(ticket, token);
+  assert.equal(html.includes(token), false);
+  assert.equal((await exchangeLink(link)).status, 401);
+  assert.equal((await fetch(url + '/api/health?token=' + token)).status, 401);
+  const headers = { Authorization: 'Bearer ' + token };
+  for (const extra of [
+    { Origin: 'null' }, { Origin: url + '0' }, { Origin: 'https://example.org' },
+    { 'Sec-Fetch-Site': 'cross-site' }, { 'Sec-Fetch-Site': 'same-site' },
+  ]) {
+    for (const method of ['OPTIONS', 'GET', 'POST', 'DELETE']) {
+      const res = await fetch(url + '/api/health', { method, headers: { ...headers, ...extra } });
+      assert.equal(res.status, 403, JSON.stringify(extra));
+      assert.equal(res.headers.has('access-control-allow-origin'), false);
+    }
+  }
+  const auth = await fetch(url + '/api/health', { headers: { ...headers, Origin: url, 'Sec-Fetch-Site': 'same-origin' } });
+  assert.equal(auth.status, 200);
+  // Session history and process control stay in Orca, even for signed-in boards.
+  for (const route of ['sessions', 'sessions/delete', 'sessions/bulk-clean', 'mcp-restart-stale']) {
+    const method = route === 'sessions' ? 'GET' : 'POST';
+    assert.equal((await fetch(url + '/api/' + route, { method, headers })).status, 404);
+  }
+  const expire = server.issueBoardLink();
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now + 61_000);
+  try { assert.equal((await exchangeLink(expire)).status, 401); }
+  finally { clock.mock.restore(); }
+  const next = await startWebServer({ port: 0, env });
+  t.after(() => new Promise(resolve => next.server.close(resolve)));
+  assert.equal((await fetch(next.url + '/api/health', { headers })).status, 401);
+});
+
+describe('9. Web Board & Orca Panel interactive human ops, TEAM_HUB_TOKEN auth, same-origin checks & /api/artifact security', () => {
+  test('enforces TEAM_HUB_TOKEN auth, rejected preflight, malformed JSON 400, human state transitions & /api/artifact traversal defense', async () => {
     const { worktrees, env } = createSampleTeamRepo();
     const token = 'test-secret-token-2026';
     const secureEnv = { ...env, HOST: '127.0.0.1', TEAM_HUB_TOKEN: token };
@@ -1510,9 +1698,10 @@ describe('9. Web Board & Orca Panel interactive human ops, TEAM_HUB_TOKEN auth, 
     const { server, url } = await startWebServer({ port: 0, env: secureEnv });
 
     try {
-      // 1) OPTIONS preflight MUST return 204 BEFORE auth
+      // 1) No anonymous preflight grant
       const optRes = await fetch(`${url}/api/projects`, { method: 'OPTIONS' });
-      assert.equal(optRes.status, 204);
+      assert.equal(optRes.status, 405);
+      assert.equal(optRes.headers.has('access-control-allow-origin'), false);
 
       // 2) Missing token MUST return 401
       const unauthRes = await fetch(`${url}/api/projects`);
@@ -1547,34 +1736,40 @@ describe('9. Web Board & Orca Panel interactive human ops, TEAM_HUB_TOKEN auth, 
       assert.equal(artUnauth.status, 401);
 
       const artValid = await fetch(
-        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('shots/valid.png')}&token=${encodeURIComponent(token)}`
+        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('shots/valid.png')}`,
+        { headers: authHeaders }
       );
       assert.equal(artValid.status, 200);
+      assert.equal(artValid.headers.has('access-control-allow-origin'), false);
       assert.equal(artValid.headers.get('content-type'), 'image/png');
       const gotBytes = Buffer.from(await artValid.arrayBuffer());
       assert.deepEqual(gotBytes, pngBytes);
 
       // /etc/passwd -> 403
       const artAbsPasswd = await fetch(
-        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('/etc/passwd')}&token=${encodeURIComponent(token)}`
+        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('/etc/passwd')}`,
+        { headers: authHeaders }
       );
       assert.equal(artAbsPasswd.status, 403);
 
       // ../../etc/passwd -> 403
       const artRelPasswd = await fetch(
-        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('../../etc/passwd')}&token=${encodeURIComponent(token)}`
+        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('../../etc/passwd')}`,
+        { headers: authHeaders }
       );
       assert.equal(artRelPasswd.status, 403);
 
       // Symlink pointing outside worktree -> 403 (defeated by fs.realpathSync)
       const artSymlink = await fetch(
-        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('shots/symlink-escape.png')}&token=${encodeURIComponent(token)}`
+        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('shots/symlink-escape.png')}`,
+        { headers: authHeaders }
       );
       assert.equal(artSymlink.status, 403);
 
       // Non-image file inside worktree -> 403
       const artTxt = await fetch(
-        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('notes.txt')}&token=${encodeURIComponent(token)}`
+        `${url}/api/artifact?project_id=${encodeURIComponent(loc.projectId)}&path=${encodeURIComponent('notes.txt')}`,
+        { headers: authHeaders }
       );
       assert.equal(artTxt.status, 403);
 
@@ -1839,7 +2034,7 @@ describe('10. v2 stability upgrades: never-claimed verifier, CAS threads, durabl
     delete env.TEAM_HUB_ROLE;
     delete env.TEAM_HUB_TOKEN;
 
-    const { server, url } = await startWebServer({ port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       // 1) One-click provision 3 initial roles via HTTP API
       const provRes = await fetch(`${url}/api/projects/provision`, {
@@ -1908,7 +2103,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     delete env.TEAM_HUB_ROLE;
     delete env.TEAM_HUB_TOKEN;
 
-    const { server, url } = await startWebServer({ port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       // 1) /api/catalog returns templates, effort_levels, agents & models_by_agent
       const catRes = await fetch(`${url}/api/catalog`);
@@ -2179,7 +2374,7 @@ describe('11. Decoupled functional roles, templates, custom roles, model/effort/
     delete env.TEAM_HUB_ROLE;
     delete env.TEAM_HUB_TOKEN;
 
-    const { server, url } = await startWebServer({ port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       const provRes = await fetch(`${url}/api/projects/provision`, {
         method: 'POST',
@@ -2626,7 +2821,7 @@ describe('12. Active role wake (`notify_role`) & Worktree dependency cache reuse
     delete env.TEAM_HUB_ROLE;
     delete env.TEAM_HUB_TOKEN;
 
-    const { server, url } = await startWebServer({ port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       const provRes = await fetch(`${url}/api/projects/provision`, {
         method: 'POST',
@@ -3200,7 +3395,7 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
       false
     );
 
-    // Plug-and-play bootstrap writes portable `~/.team-hub/mcp-entry.mjs` + syncs SKILL.md
+    // Activation writes only the MCP entry, never an external skill.
     const fakeHome = path.join(base, 'pnp-home');
     const fakeHubHome = path.join(fakeHome, '.team-hub');
     const fakePkg = path.join(base, 'pnp-plugin');
@@ -3233,14 +3428,8 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
       resolveEffectiveMcpServerPath(path.join(fakePkg, 'src'), { TEAM_HUB_HOME: fakeHubHome }),
       fakeServerJs
     );
-    assert.equal(
-      fs.readFileSync(path.join(fakeHome, '.agents', 'skills', 'team-hub', 'SKILL.md'), 'utf8'),
-      '# Demo Skill\n'
-    );
-    assert.equal(
-      fs.readFileSync(path.join(fakeHome, '.claude', 'skills', 'team-hub', 'SKILL.md'), 'utf8'),
-      '# Demo Skill\n'
-    );
+    assert.equal(fs.existsSync(path.join(fakeHome, '.agents')), false);
+    assert.equal(fs.existsSync(path.join(fakeHome, '.claude', 'skills', 'team-hub')), false);
     // Second call is idempotent (no redundant writes)
     const bootRes2 = ensurePlugAndPlayBootstrap({
       pluginRoot: fakePkg,
@@ -3248,7 +3437,15 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
       homeDir: fakeHome,
     });
     assert.equal(bootRes2.mcp_entry_updated, false);
-    assert.equal(bootRes2.synced_skills.length, 0);
+    const other = path.join(base, 'other-server.js');
+    fs.writeFileSync(other, '// old runtime');
+    fs.writeFileSync(bootRes.mcp_entry_path, '// team-hub-mcp-target: ' + other);
+    const repaired = ensurePlugAndPlayBootstrap({
+      pluginRoot: fakePkg, homeDir: fakeHome,
+      env: { TEAM_HUB_HOME: fakeHubHome, TEAM_HUB_MCP_SERVER_PATH: other },
+    });
+    assert.equal(repaired.mcp_entry_updated, true);
+    assert.equal(resolveEffectiveMcpServerPath(path.join(fakePkg, 'src'), { TEAM_HUB_HOME: fakeHubHome }), fakeServerJs);
 
     // Simulating an Orca plugin install copy: copied plugin dir has brand-new mtime, while
     // `orca-plugin.json` points to the real (older) `src/mcp/server.js` -> MUST return real mtime!
@@ -4101,7 +4298,7 @@ describe('14. Orca in-place chat changes', () => {
     const write = (extra) => db.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?,?,?)').run(
       sid, JSON.stringify({ location: { workspaceId: 'repo::' + worktreePath }, ...extra }), 'new-thread'
     );
-    const { server, url } = await startWebServer({ host: '127.0.0.1', port: 0, env });
+    const { server, url, fetch } = await openTestBoard(env);
     try {
       const web = async () => {
         const res = await fetch(url + '/api/projects/' + project.project_id + '/board');

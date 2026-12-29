@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca%20Marketplace-pople5201.team--hub-4f46e5?style=flat-square" alt="Orca Plugins Marketplace" /></a>
+    <a href="https://orca.dev/plugins/pople5201/orca-agent-team-hub"><img src="https://img.shields.io/badge/Orca-Listing%20status-4f46e5?style=flat-square" alt="Orca listing status" /></a>
     <a href="https://github.com/stablyai/orca"><img src="https://img.shields.io/badge/Built%20for-Orca%20%3E%3D1.4.276-6366f1?style=flat-square" alt="Built for Orca >=1.4.276" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/releases"><img src="https://img.shields.io/github/v/release/pople5201/Orca-agent-team-hub?style=flat-square&color=4f46e5" alt="GitHub Release" /></a>
     <a href="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml"><img src="https://github.com/pople5201/Orca-agent-team-hub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -51,9 +51,9 @@ Team-Hub 把 Orca 里的多个 AI 对话组织成一支团队。你可以像带�
 
 **每单都验收，每五单再看一次团队。** 一次漏写续费价，总控退回补齐。连续三批都有同类证据，系统提出一条检查建议。总控可以把它加入本项目的检查清单，也可以撤销。涉及权限、模型、架构或全局规则的建议留给你决定。
 
-[团队使用指南](docs/team-model.md) · [试用版工作规则](docs/team-decisions.md) · [提交反馈](https://github.com/pople5201/Orca-agent-team-hub/issues)
+[团队使用指南](docs/team-model.md) · [团队工作规则](docs/team-decisions.md) · [提交反馈](https://github.com/pople5201/Orca-agent-team-hub/issues)
 
-> 本文介绍 main 上的 **1.1.0-rc.2 候选版**，需要 Orca、Git 和支持内置 SQLite 的 Node.js。旧版 v1.0.3 的安装链接仍指向原有功能。试用这些新功能请按下方源码安装说明操作。
+**[下载 v1.1.0 正式版](https://github.com/pople5201/Orca-agent-team-hub/releases/tag/v1.1.0)** · [在 Orca 中安装](#安装与环境要求) · [本地数据与权限](#本地数据与权限)
 
 ---
 
@@ -69,7 +69,7 @@ Team-Hub 把 Orca 里的多个 AI 对话组织成一支团队。你可以像带�
 
 ### 2. 全屏本地 Web 看板（Obsidian Glass 深色主题）
 
-随 Orca 插件自动托管于 `http://127.0.0.1:3888`（脱离 Orca 也可通过 `npm run daemon` 独立运行），零构建步骤、零前端依赖：
+点击侧边栏的「打开全屏 Web 看板」即可查看。默认按需启动，仅在本机监听。
 
 <div align="center">
   <img src="docs/assets/web-board-demo.png" alt="Team-Hub Web Dashboard Preview" width="100%" />
@@ -131,35 +131,33 @@ stateDiagram-v2
 | 能力模块 | Orca 插件模式（主推 · 完整体验） | 脱离 Orca 独立模式（精简 · 仅底层账本） |
 | :--- | :---: | :---: |
 | SQLite WAL 状态机账本 + 11 个 Stdio MCP 工具 | ✅ | ✅ |
-| 本地全屏 Web 看板（`127.0.0.1:3888`） | ✅ 自动托管 | ✅ 需手动 `npm run daemon` |
+| 本地全屏 Web 看板（`127.0.0.1:3888`） | ✅ 点击打开 | ✅ 设置访问令牌后运行 `npm run daemon` |
 | Orca 侧边栏团队编排面板 + Worktree 自动层级分组 | ✅ | ❌ |
 | 工单流转 ~2s 自动唤醒下游角色 + 总控与执行岗长期复用主会话 | ✅ | ❌（需手动在各终端切换触发） |
 | 实时探测已安装 Agent / 模型 + 统一会话管理 | ✅ | ❌ |
 
-### 安装旧版 v1.0.3
+### 在 Orca 安装 v1.1.0
 
-1. 打开 Orca → **设置 → 插件**（快捷键 `⌘⌥X`）：
-   - **社区插件市场直接搜索**：在插件列表中搜索 **`Team-Hub`**（上架页：[orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)），点击 **审核并安装**；
-   - **或通过 Git URL 立即安装**：点击右上角 **`+ 添加插件` → `从 Git URL…`**，粘贴：
-     ```text
-     https://github.com/pople5201/Orca-agent-team-hub#v1.0.3
-     ```
-2. 确认权限后启用，插件激活时会自动生成便携 `~/.team-hub/mcp-entry.mjs`、同步 `SKILL.md` 并启动 `http://127.0.0.1:3888` 本地全屏看板。
-3. 在 Orca 左侧栏打开 **Team-Hub**，点击 **`+ 建项目`** 选择任意本地 Git 仓库和模板，即可一键拉起整套多角色 Worktree 团队！
+1. 在 Orca 的 **设置 → 插件 → 添加插件 → 从 Git URL** 中粘贴下面的地址。
 
-### 从源码试用候选版
+   ```text
+   https://github.com/pople5201/Orca-agent-team-hub#v1.1.0
+   ```
+
+2. 核对发布者 `pople5201`、版本和权限后启用。打开左侧 **Team-Hub**，确认标题旁显示 `v1.1.0`。
+3. 新项目可选「核心团队」。已有项目保留原岗位。全屏看板和外部技能从面板按需打开。
+
+升级前备份团队账本并停用重复副本。新版本将账本升级到 schema 6。旧对话可能需要重新连接 MCP。Git URL 可独立安装，[Orca 商店收录状态](https://orca.dev/plugins/pople5201/orca-agent-team-hub)由官方更新。
+
+### 从固定版本源码安装
 
 ```bash
-git clone https://github.com/pople5201/Orca-agent-team-hub.git
+git clone --branch v1.1.0 --depth 1 https://github.com/pople5201/Orca-agent-team-hub.git
 cd Orca-agent-team-hub
 ./scripts/install.sh
 ```
 
-一条命令自动完成全部初始化：
-1. 跑完完整自动化测试套件（验证本地 `node:sqlite` 与状态机）
-2. 生成便携启动入口 `~/.team-hub/mcp-entry.mjs`（无需手改任何绝对路径）
-3. 自动安装 `SKILL.md` 到 `~/.agents/skills/team-hub/` 及本机已有的 Claude / Codex / Antigravity Skills 目录
-4. 注册并安装 Orca v2 插件（**内置 MCP 服务 + 侧边栏编排面板 + 自动托管 `http://127.0.0.1:3888` 全屏看板**）
+脚本会运行完整测试，设置 CLI 和 MCP 入口，再请求 Orca 安装插件。外部技能默认不安装。
 
 > 首次安装本地 `trusted-worker` 插件时，若 Orca 安全门禁输出确认指纹，按提示补执行 `./scripts/install.sh --approve <fingerprint>` 即可。
 
@@ -168,7 +166,7 @@ cd Orca-agent-team-hub
 如果你暂时没有安装 Orca，也可以仅用底层的 SQLite WAL 账本、Stdio MCP（接入 Claude Code / Codex / Cursor）与手动启动的 Web 看板（**注意：不包含侧边栏插件、自动唤醒与会话编排能力**）：
 
 ```bash
-git clone https://github.com/pople5201/Orca-agent-team-hub.git
+git clone --branch v1.1.0 --depth 1 https://github.com/pople5201/Orca-agent-team-hub.git
 cd Orca-agent-team-hub
 ./scripts/install.sh --skip-orca
 ```
@@ -188,19 +186,20 @@ cd Orca-agent-team-hub
    ```bash
    ./scripts/init-worktrees.sh /path/to/your-git-repo
    ```
-3. 启动本地全屏 Web 看板：
-   ```bash
-   npm run daemon
-   # 访问 http://127.0.0.1:3888
-   ```
+3. 若需独立看板，先在当前终端设置私密的 `TEAM_HUB_TOKEN`，再运行 `npm run daemon`。建议用密码管理器生成 32 字节随机值。打开 `http://127.0.0.1:3888`，在页面内输入同一令牌。不要把令牌放进网址。
 
-> **安全边界提示**：Team-Hub 的 `SKILL.md` 遵循**「默认关闭、按需激活」**原则——普通单人对话或没有 `.agent-role` 的仓库绝不会触发团队工单流，不污染你的日常单 Agent 体验。
+## 本地数据与权限
+
+- **看板**默认关闭。点击侧边栏按钮后只监听本机回环地址。每次启动生成新凭据，最近一次打开链接在 60 秒内仅能使用一次。网页通过请求头鉴权，凭据只保留在页面内存中。刷新或重启后请重新从面板打开。独立 API 客户端使用 `Authorization: Bearer <token>`。跨来源请求不放行。网页端不能列出或删除本地会话，也不能重启 MCP 进程。
+- **技能**由你在「外部技能」逐个选择。目标是 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/antigravity-cli/skills` 或 `~/.gemini/config/skills` 下的 `team-hub/SKILL.md`。安装后该工具在其他项目也能读取。插件不会静默覆盖现有文件。卸载前可在同一位置移除未修改的原件，自定义文件和符号链接会保留。
+- **MCP** 启动文件 `~/.team-hub/mcp-entry.mjs` 指向当前插件自带的 `src/mcp/server.js`。启用插件需要信任它以你的本机权限运行 Node 代码。
+- **对话与清理**。为识别工作区、模型、打开状态及历史记录，Team-Hub 以只读方式访问 Orca 的 `agent-session-domain.db`。官方 Host API 提供这些字段后会优先迁移。会话管理还会匹配本机记录。你在 Orca 面板确认单条或批量清理后，对应的已关闭会话文件会被永久删除，可能涉及 `~/.gemini/antigravity-cli`（含关联产物）、`~/.claude/projects`、`~/.codex/sessions` 或自定义账号目录。清理前请核对范围并备份。
 
 ---
 
 ## 🧩 内置模板与 11 个 MCP 工具
 
-在支持原对话切换的 Orca 版本中，`team_status` 的精简成员列表按主会话返回当前的 `agent`、`model` 和 `effort`。完整状态和 `decision_record(action="list_members")` 用 `session_runtime` 表示当前配置，`preferred_*` 保留新建对话的预设。尚未生效的选择单独显示为 `staged_target`。如果无法读取 Orca 本地会话记录，Team-Hub 回退到绑定时的记录或预设。手动新开了另一条对话时，仍需主动选择「设为当前主会话」。
+在支持原对话切换的 Orca 版本中，`team_status` 的精简成员列表按主会话返回当前的 `agent`、`model` 和 `effort`。完整状态和 `decision_record(action="list_members")` 用 `session_runtime` 表示当前配置，`preferred_*` 保留新建对话的预设。尚未生效的选择单独显示为 `staged_target`。如果无法读取 Orca 本地会话记录，Team-Hub 回退到绑定时的记录或预设。总负责人可用多条对话分别发起任务。总控与执行岗若要更换主会话，请选「设为当前主会话」。
 
 ### 7 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
 
@@ -268,7 +267,7 @@ team-hub/
 │   └── plugin/               # Orca trusted-worker 后台守护 & 侧边栏 HTML 面板
 ├── skills/team-hub/SKILL.md  # 多模型协作规约（默认关闭、按需激活）
 ├── scripts/
-│   ├── install.sh            # 一键测试 + 便携 MCP 引导 + 安装 Skill + 注册 Orca 插件
+│   ├── install.sh            # 一键测试 + 便携 MCP 引导 + 注册 Orca 插件
 │   ├── init-worktrees.sh     # 脱离 Orca 时手动初始化 Worktree 的 CLI 脚本
 │   ├── team-hub-cli.sh       # 轻量 CLI 封装
 │   └── sync-github.sh        # 带隐私/密钥漏出守卫的一键同步推送脚本
