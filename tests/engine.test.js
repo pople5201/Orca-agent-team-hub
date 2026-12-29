@@ -97,6 +97,10 @@ import { startWebServer } from '../src/daemon/web-server.js';
 import { TOOLS } from '../src/mcp/server.js';
 import { deliverCoalescedBundleForRole } from '../src/plugin/worker.js';
 
+// Never associate a synthetic project with the Orca chat running this suite.
+delete process.env.ORCA_AGENT_SESSION_ID;
+delete process.env.TEAM_HUB_WEB_LEAD;
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -1167,7 +1171,7 @@ describe('7. Real Stdio MCP subprocess & Local HTTP Web Board integration', () =
     const statusPayload = JSON.parse(responses[2].result.content[0].text);
     assert.equal(responses[2].result.isError, false);
     assert.equal(statusPayload.identity.role, 'lead');
-    assert.equal(statusPayload.mcp_runtime.version, '1.3.0');
+    assert.equal(statusPayload.mcp_runtime.version, '1.4.0');
     assert.equal(statusPayload.mcp_runtime.tool_count, 11);
     assert.equal(statusPayload.mcp_runtime.stale_on_disk, false);
 
@@ -1214,7 +1218,7 @@ describe('7. Real Stdio MCP subprocess & Local HTTP Web Board integration', () =
 });
 
 describe('8. MCP protocol edge cases, escape hatches, zero-amnesia recovery & human-role blocking', () => {
-  test('SKILL.md and ORCA_CRON_PROMPT.md stay 100% consistent with the 10 registered MCP tools', () => {
+  test('SKILL.md documents all registered MCP tools', () => {
     const skillText = fs.readFileSync(
       path.join(PROJECT_ROOT, 'skills', 'team-hub', 'SKILL.md'),
       'utf8'

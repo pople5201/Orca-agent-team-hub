@@ -19,7 +19,7 @@
 
 ### 第 2 步：验收 `IN_REVIEW` 工单（含截图门禁与跨厂审查）
 对每个状态为 `IN_REVIEW` 的工单：
-1. 检查提交代码与证据：
+1. 先读取 `delivery_kind`。成果单按 `artifact_refs` 复核交付物、来源、日期与采样口径。代码单按以下步骤检查。
    - 在本地只读查看 diff：`git diff <integration_branch>...<commit_sha>`；
    - 核对修改文件是否越出工单 `file_scope`、是否违反任何 `VETO` 历史否决决策；
    - 核对 `evidence.tests_passed` 与测试日志；
@@ -30,6 +30,9 @@
    - 不达标：调用 `task_review(..., mode="pm_gate", verdict="reject", review_notes="<逐条给出可执行的修复点>")`（达到 `max_retries` 将自动升级为 `NEEDS_LEAD`）。
 
 ### 第 3 步：合并 `APPROVED` 工单至集成分支
+
+成果单在验收通过后直接用 task_merge 和 merge_notes 登记核验结论。代码单按下列步骤集成。向负责人回报时按工单或需求分别传 task_id 或 epic_id，直接回复交接用 reply_to_event_id。新工单要保留交接提供的 origin_event_id。每五张完成单的复盘由独立会话负责，总控读取报告后决定是否改流程。
+
 对每个状态为 `APPROVED` 的工单：
 1. 在 `pm` Worktree 切换到该 Epic 的 `integration_branch`，确认工作区干净。
 2. 执行 `git merge --no-ff <commit_sha>`，运行项目核心测试套件验证集成后无回归。

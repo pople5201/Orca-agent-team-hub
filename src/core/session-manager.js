@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { protectedLeads } from './lead-routing.js';
 import { deleteAntigravityConversationViaCli } from './catalog.js';
 import { canonicalChatId, getOrcaAgentSessionDbPath, hydrateOrcaSessionRow } from './context-monitor.js';
 import { getProjectDbById, listRegisteredProjects, readRegistry } from './db.js';
@@ -276,6 +277,11 @@ async function collectTeamHubSessionBindings(env = process.env) {
           });
         }
       }
+      for (const id of protectedLeads(entry.db)) {
+        if (!primaryBySessionId.has(id)) primaryBySessionId.set(id, {
+          project_id: p.project_id, project_name: p.name, role: 'lead', label: '总负责人 · 待回报',
+        });
+      }
       // Also map repo_root itself to this project
       if (p.repo_root && !roleByWorktreeCanon.has(canonSafe(p.repo_root))) {
         roleByWorktreeCanon.set(canonSafe(p.repo_root), {
@@ -504,7 +510,7 @@ export async function permanentlyDeleteClosedSession({
   if (primaryBySessionId.has(cleanSid)) {
     const owner = primaryBySessionId.get(cleanSid);
     throw new Error(
-      `安全保护：#${cleanSid.slice(0, 8)} 是「${owner.project_name} / ${owner.label}」当前绑定的唯一主会话，禁止删除！请先改绑其他主会话并关闭标签页后再删。`
+      `安全保护：#${cleanSid.slice(0, 8)} 是「${owner.project_name} / ${owner.label}」受保护的主会话或待回报对话，禁止删除！`
     );
   }
 

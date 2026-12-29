@@ -80,7 +80,7 @@ fi
 
 echo ""
 echo "==> [2/5] Running automated test suite"
-(cd "$PROJECT_DIR" && node --no-warnings --test tests/engine.test.js)
+(cd "$PROJECT_DIR" && npm test)
 
 echo ""
 echo "==> [3/5] Validating Orca v2 plugin manifest"

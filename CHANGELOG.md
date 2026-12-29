@@ -4,6 +4,15 @@ All notable changes to **Team-Hub** are documented in this file.
 
 ## [Unreleased]
 
+### Team model 1.1.0-rc.1
+
+- Store Lead request origins and address the outbox per conversation. Validate worktrees, retain ambiguous deliveries and keep human decisions attached to the original chat.
+- Add concise role guides for requirement interviews, specs, ticket breakdown and independent retrospectives. Reuse one retrospective conversation per project after five new completions.
+- Support artifacts with verifiable references and review notes. Add a market, pricing and growth template.
+- Migrate existing ledgers to schema 5 without replaying historical completions. The MCP schema is now 1.4.0. Web Lead mode exposes only Lead tools.
+- Gate web returns on a registered conversation in the dedicated agent-owned ego-browser space. Hold drafts, busy windows and uncertain receipts.
+
+
 ### Orca chat continuity
 - Follow the bound chat ID across in-place agent, model and effort changes in the sidebar, Web Board and MCP. Keep launch presets separate and avoid rotating a worker for a change already applied inside Orca.
 - Hold queued deliveries while a switch is pending or the primary chat is waiting for human input. Keep the original binding when an open chat briefly rejects mail during handover.

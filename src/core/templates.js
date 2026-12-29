@@ -362,6 +362,23 @@ export const PROJECT_TEMPLATES = Object.freeze({
     ],
   },
 
+  market_ops: {
+    id: 'market_ops',
+    name: '市场调研、定价与增长',
+    description: '从可核验的报价样本，到分档比价、毛利测算和增长实验。默认交付成果，不自动调价、发布或投放。',
+    roles: [
+      ['lead', '总负责人', '明确目标人群、价格边界、成本假设和成功标准。'],
+      ['pm', '总控', '锁定样本口径，按交付物拆单并复核。'],
+      ['market_research', '市场调研', '采集公开报价和用户反馈，去重并留存来源。'],
+      ['pricing', '定价分析', '按权益、地区和周期统一口径，输出价格分布与毛利测算。'],
+      ['fact_check', '独立核验', '独立抽查链接、统计口径和关键结论。'],
+      ['growth_ops', '增长运营', '设计获客和转化实验，评估成本与停止条件。'],
+    ].map(([role, label, description]) => ({
+      role, label, description, default_checked: true, manual_only: false,
+      requires_screenshot: false, tier: ['lead','pm'].includes(role) ? role : 'worker',
+    })),
+  },
+
   legacy_4w: {
     id: 'legacy_4w',
     name: '经典 6 岗（兼容旧版角色名）',

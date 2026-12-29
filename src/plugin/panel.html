@@ -1451,6 +1451,9 @@
             const surfLabel = surf === 'terminal' ? '⌨️ CLI' : '💬 对话';
             const isGov = Boolean(m.is_governance_role || m.role === 'lead' || m.role === 'pm');
             const isWebEgo = m.chat_channel === 'web_ego';
+            const multi = m.role === 'lead';
+            const webCount = Number(m.web_pending_count || 0);
+            const retro = ui.board.retro;
             const anomaly = !isWebEgo && m.runtime_anomaly && m.runtime_anomaly.has_error ? m.runtime_anomaly : null;
             const statusText = anomaly
               ? (anomaly.badge || '🚨 异常停摆')
@@ -1468,8 +1471,8 @@
             const effortLabel = current ? current.effort : m.preferred_effort;
             const preset = [m.preferred_agent, m.preferred_model, m.preferred_effort].filter(Boolean).join(' · ');
             const openTabs = Array.isArray(m.open_workspace_sessions) ? m.open_workspace_sessions : [];
-            const hasOtherOpenTab = Boolean((!pInfo || pInfo.tab_closed) && openTabs.length > 0);
-            const trulyClosedNoOpenTab = Boolean(pInfo && pInfo.tab_closed && openTabs.length === 0);
+            const hasOtherOpenTab = !multi && Boolean((!pInfo || pInfo.tab_closed) && openTabs.length > 0);
+            const trulyClosedNoOpenTab = !multi && Boolean(pInfo && pInfo.tab_closed && openTabs.length === 0);
             const drift = m.config_drift || { drifted: false, reasons: [] };
             const queuedCount = Number(m.pending_delivery_count || 0);
             const cardAlert = Boolean(
@@ -1489,7 +1492,10 @@
             // Primary session strip: plain-Chinese, human-readable status (never cry "closed" if left sidebar already has an open conversation!)
             const sessionStripHtml = m.provisioned
               ? '<div class="session-strip">' +
-                  (pInfo && pInfo.tab_open
+                  (multi ? '<span><strong>按发起对话回报</strong> · 已打开 ' + esc(openTabs.length) +
+                       ' 个 Orca 对话' + (m.web_chat_url ? ' · 网页已登记' : '') +
+                       (pInfo ? ' · 备用 #' + esc(pInfo.short_id) : '') + '</span>'
+                    : pInfo && pInfo.tab_open
                     ? '<span title="完整主会话 ID: ' + esc(pInfo.session_id) + (pInfo.preview ? ' · 最新回复: ' + esc(cleanSnippet(pInfo.preview, 80)) : '') + '">' +
                         '🟢 主会话 <strong class="mono">#' + esc(pInfo.short_id) + '</strong> · ' + esc(fmtRelTime(pInfo.last_used_at)) +
                       '</span>'
@@ -1515,10 +1521,10 @@
               : '';
 
             const alertsHtml =
-              (isWebEgo
+              (isWebEgo || webCount > 0
                 ? '<div class="inline-alert warn">' +
-                    '<div>🌐 <strong>当前使用「网页备用对话」（Ego）</strong>' +
-                      (queuedCount > 0 ? ' · 有 <strong>' + esc(queuedCount) + '</strong> 条新汇报等待推送' : ' · 随时可一键推送最新账本进展') +
+                    '<div>🌐 <strong>网页对话（Ego）</strong>' +
+                      (webCount > 0 ? ' · 有 <strong>' + esc(webCount) + '</strong> 条新汇报等待推送' : ' · 随时可一键推送最新账本进展') +
                       '</div>' +
                     '<div class="muted" style="margin-top:2px">' +
                       (m.web_chat_url
@@ -1531,9 +1537,9 @@
                         ? '<button class="primary sm quick-bind-web-btn" data-role="' + esc(m.role) + '">🔗 绑定本项目网页</button>'
                         : '') +
                       '<button class="' + (m.web_chat_url ? 'primary ' : '') + 'sm push-web-chat-btn" data-role="' + esc(m.role) + '">' +
-                        (queuedCount > 0 ? '📨 一键推送到网页（' + esc(queuedCount) + ' 条）' : '📨 推送最新进展到网页') +
+                        (webCount > 0 ? '📨 一键推送到网页（' + esc(webCount) + ' 条）' : '📨 推送最新进展到网页') +
                       '</button>' +
-                      '<button class="sm switch-channel-btn" data-role="' + esc(m.role) + '" data-channel="orca">🔄 切回 Orca 主会话</button>' +
+                      (multi ? '' : '<button class="sm switch-channel-btn" data-role="' + esc(m.role) + '" data-channel="orca">🔄 切回 Orca 主会话</button>') +
                     '</div>' +
                   '</div>'
                 : '') +
@@ -1645,7 +1651,7 @@
                 '<div class="row">' +
                   (s.tab_open
                     ? '<button class="sm ' + (s.is_primary ? '' : 'primary') + ' confirm-bind-session-btn" data-role="' + esc(m.role) + '" data-session-id="' + esc(s.session_id) + '">' +
-                        (s.is_primary ? '重新确认主会话' : '✅ 设为当前主会话') +
+                        (multi ? '设为备用对话' : s.is_primary ? '重新确认主会话' : '✅ 设为当前主会话') +
                       '</button>'
                     : '<button class="primary sm recover-continue-btn" data-role="' + esc(m.role) + '" data-session-id="' + esc(s.session_id) + '" title="读取最近对话摘要与记忆卡，开启新主会话无损承接">无损续接</button>' +
                       (s.can_resume_native
@@ -1695,7 +1701,7 @@
                 '<span class="pill accent">' + esc(isWebEgo ? '🌐 网页备用' : surfLabel) + '</span>' +
                 (isGov
                   ? '<button class="sm switch-channel-btn" data-role="' + esc(m.role) + '" data-channel="' + (isWebEgo ? 'orca' : 'web_ego') + '" title="' + (isWebEgo ? '切回原 Orca 主会话（原绑定完全保留）' : '临时切换为第二个对话：Ego 网页备用（不删原 Orca 绑定，随时可切回）') + '">' +
-                      (isWebEgo ? '切回 Orca 对话' : '🌐 切到网页备用') +
+                      (multi ? (isWebEgo ? '备用改为 Orca' : '备用改为网页') : isWebEgo ? '切回 Orca 对话' : '🌐 切到网页备用') +
                     '</button>'
                   : '') +
                 '<span class="pill' + (current ? ' accent' : '') + '" title="新建对话预设 · ' + esc(preset) + '">' +
@@ -1705,6 +1711,13 @@
                 (m.notes ? '<span class="pill">有记忆</span>' : '') +
               '</div>' +
               sessionStripHtml +
+              (multi ? '<div class="muted">原窗口忙时排队，失效时转上一个可用对话。切换窗口无需重绑。</div>' : '') +
+              (m.role === 'pm' && retro ? '<div class="session-strip"><strong>独立复盘</strong><span>本轮 ' +
+                esc(retro.progress) + ' / ' + esc(retro.interval) + ' · 待回报 ' + esc(retro.pending_count ?? retro.pending.length) +
+                '</span></div>' + (retro.latest ? '<details><summary>最近复盘 · ' + esc(retro.latest.id) +
+                '</summary><div class="muted">' + esc(retro.latest.summary) + '</div></details>' : '') : '') +
+              (m.pending_delivery_last_error === 'receipt_unknown' ?
+                '<div class="inline-alert warn">回执不明确，已暂停重发。请核对收件记录。</div>' : '') +
               alertsHtml +
               (m.description ? '<div class="muted">' + esc(m.description) + '</div>' : '') +
               '<div class="row">' +
@@ -1712,7 +1725,7 @@
                   ? (m.orca_chat_session_id && !(pInfo && pInfo.tab_closed)
                       ? '<button class="primary sm focus-primary-btn" data-role="' + esc(m.role) + '" title="切换到工作区并定位唯一主会话 #' + esc(pInfo?.short_id || '') + '">定位主会话</button>'
                       : '') +
-                    '<button class="sm bind-primary-btn ' + (m.needs_human_session_bind || trulyClosedNoOpenTab ? 'primary' : '') + '" data-role="' + esc(m.role) + '">绑定 / 历史</button>' +
+                    '<button class="sm bind-primary-btn ' + (m.needs_human_session_bind || trulyClosedNoOpenTab ? 'primary' : '') + '" data-role="' + esc(m.role) + '">' + (multi ? '对话 / 历史' : '绑定 / 历史') + '</button>' +
                     '<button class="sm open-wt-btn" data-role="' + esc(m.role) + '">工作区</button>' +
                     '<button class="sm launch-role-btn" data-role="' + esc(m.role) + '" title="' + (isGov ? '仅限人工手动新开治理层对话' : '手动新开一条对话并替换主会话') + '">' + (isGov ? '手动新开' : (surf === 'terminal' ? '启动终端' : '新开对话')) + '</button>'
                   : '<button class="primary sm add-member-btn" data-role="' + esc(m.role) + '">+ 创建工作区</button>') +
@@ -1754,7 +1767,7 @@
                             '<option value="orca"' + (!isWebEgo ? ' selected' : '') + '>💬 默认：Orca 本地主会话（全自动）</option>' +
                             '<option value="web_ego"' + (isWebEgo ? ' selected' : '') + '>🌐 备用：Ego 网页对话（人工一键推送，随时可切回）</option>' +
                           '</select>' +
-                          '<input id="mWebUrl-' + esc(m.role) + '" placeholder="网页对话链接（留空自动匹配 Ego 里的 Gemini 标签，或点上方选取）" value="' + esc(m.web_chat_url || '') + '" />' +
+                          '<input id="mWebUrl-' + esc(m.role) + '" placeholder="粘贴专属网页对话链接，或点上方从 Ego 选取" value="' + esc(m.web_chat_url || '') + '" />' +
                           (ui.egoWebTabsRole === m.role
                             ? (ui.egoWebTabsLoading
                                 ? '<div class="muted">正在只读扫描 Ego 中已打开的 AI 网页标签…</div>'
@@ -2341,12 +2354,12 @@
                 ui.bindPickerRole = null;
                 ui.bindPickerSessions = [];
                 const drainedTxt = res.drained_count > 0 ? '，并已投递队列中积压消息' : '';
-                showNotice('已绑定 ' + role + ' 唯一主会话 #' + res.short_id + drainedTxt);
+                showNotice((role === 'lead' ? '已设为备用对话 #' : '已绑定 ' + role + ' 主会话 #') + res.short_id + drainedTxt);
                 await loadAll();
               } catch (err) {
                 showNotice('绑定失败：' + (err?.message || String(err)), true);
                 btn.disabled = false;
-                btn.textContent = '设为唯一主会话';
+                btn.textContent = '设为接收对话';
               }
             });
           });
@@ -2542,7 +2555,7 @@
                     ? '<button class="sm sm-focus-ws-btn" data-path="' + esc(s.workspace_path) + '">定位窗口</button>'
                     : '') +
                   (s.tab_open && s.role && s.project_id && !s.is_primary
-                    ? '<button class="sm sm-bind-primary-btn" data-project-id="' + esc(s.project_id) + '" data-role="' + esc(s.role) + '" data-session-id="' + esc(s.session_id) + '">设为主会话</button>'
+                    ? '<button class="sm sm-bind-primary-btn" data-project-id="' + esc(s.project_id) + '" data-role="' + esc(s.role) + '" data-session-id="' + esc(s.session_id) + '">' + (s.role === 'lead' ? '设为备用对话' : '设为主会话') + '</button>'
                     : '') +
                   (s.tab_closed && s.role && s.project_id
                     ? '<button class="primary sm sm-continue-btn" data-project-id="' + esc(s.project_id) + '" data-role="' + esc(s.role) + '" data-session-id="' + esc(s.session_id) + '">无损续接</button>'
@@ -2661,7 +2674,7 @@
                   role: btn.dataset.role,
                   sessionId: btn.dataset.sessionId,
                 }, { timeoutMs: 25000 });
-                showNotice('已绑定 ' + btn.dataset.role + ' 唯一主会话 #' + res.short_id);
+                showNotice((btn.dataset.role === 'lead' ? '已设为备用对话 #' : '已绑定主会话 #') + res.short_id);
                 await Promise.all([loadAll(), loadSessionsTab()]);
               } catch (err) {
                 showNotice(err?.message || String(err), true);

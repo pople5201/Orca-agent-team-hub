@@ -30,7 +30,7 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.3.0',
+  version: '1.4.0',
 };
 
 const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
@@ -66,6 +66,11 @@ const COMMON_AUTH_PROPS = {
   },
 };
 
+const SOURCE = {
+  type: 'string', minLength: 1,
+  description: 'Lead only. On a shared MCP read ORCA_AGENT_SESSION_ID in your current shell and pass it here. Never guess. Omit on the dedicated web proxy.',
+};
+
 export const TOOLS = [
   {
     name: 'team_status',
@@ -78,6 +83,7 @@ export const TOOLS = [
       properties: {
         ...COMMON_AUTH_PROPS,
         epic_id: { type: 'string', description: 'Optional Epic ID filter (e.g. EPIC-001).' },
+        retro_batch_id: { type: 'string', description: 'For retro or PM, get exactly five results and review evidence across Epics.' },
         include_events: { type: 'boolean', default: true },
         event_limit: { type: 'integer', minimum: 1, maximum: 200, default: 10 },
         include_history: {
@@ -98,6 +104,7 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'action'],
       properties: {
+        source_session_id: SOURCE,
         ...COMMON_AUTH_PROPS,
         action: {
           type: 'string',
@@ -131,6 +138,7 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'action'],
       properties: {
+        source_session_id: SOURCE,
         ...COMMON_AUTH_PROPS,
         action: {
           type: 'string',
@@ -191,6 +199,8 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'epic_id', 'title', 'description', 'assignee_role'],
       properties: {
+        delivery_kind: { type: 'string', enum: ['code','artifact'], description: 'Research, content and market teams default to artifact. Use code for software.' },
+        origin_event_id: { type: 'integer', minimum: 1, description: 'Optional Lead handoff that originated this task.' },
         ...COMMON_AUTH_PROPS,
         epic_id: { type: 'string' },
         title: { type: 'string' },
@@ -272,12 +282,13 @@ export const TOOLS = [
   {
     name: 'task_submit',
     description:
-      'Workers-only: Submit an implemented task with branch_name, commit_sha, summary, test results, and screenshots (mandatory when requires_screenshot=true) for PM review.',
+      'Submit summary and evidence. Code requires branch_name and commit_sha. Artifact tasks require artifact_refs. Respect screenshot requirements.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['worktree_path', 'task_id', 'lease_token', 'branch_name', 'commit_sha', 'summary'],
+      required: ['worktree_path', 'task_id', 'lease_token', 'summary'],
       properties: {
+        artifact_refs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 1024 } },
         ...COMMON_AUTH_PROPS,
         task_id: { type: 'string' },
         lease_token: { type: 'string' },
@@ -322,11 +333,11 @@ export const TOOLS = [
   {
     name: 'task_merge',
     description:
-      'PM-only: Mark an APPROVED task as MERGED after merging its commit into the Epic integration_branch. Automatically unblocks dependent tasks and promotes Epic to READY_FOR_LEAD once all tasks merge.',
+      'PM-only: Close an APPROVED task. Code requires merge_commit_sha. Artifact tasks require verification in merge_notes. Automatically unblocks dependent tasks and promotes Epic to READY_FOR_LEAD once all tasks merge.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['worktree_path', 'task_id', 'merge_commit_sha'],
+      required: ['worktree_path', 'task_id'],
       properties: {
         ...COMMON_AUTH_PROPS,
         task_id: { type: 'string' },
@@ -392,6 +403,9 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'target_role', 'message'],
       properties: {
+        reply_to_event_id: { type: 'integer', minimum: 1, description: 'PM reply to an exact Lead handoff, including unscoped messages.' },
+        retro_batch_id: { type: 'string', description: 'Required for a retrospective report to PM.' },
+        source_session_id: SOURCE,
         ...COMMON_AUTH_PROPS,
         target_role: {
           type: 'string',
@@ -417,6 +431,8 @@ export const TOOLS = [
   },
 ];
 
+const WEB_TOOLS = new Set(['team_status','epic_manage','decision_record','task_arbitrate','notify_role']);
+const toolsFor = env => env.TEAM_HUB_WEB_LEAD === '1' ? TOOLS.filter(t => WEB_TOOLS.has(t.name)) : TOOLS;
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 async function dispatchTool(name, args, env = process.env) {
@@ -446,10 +462,17 @@ async function dispatchTool(name, args, env = process.env) {
     env,
   };
 
+  if (env.TEAM_HUB_WEB_LEAD === '1') {
+    if (!WEB_TOOLS.has(name)) {
+      throw new TeamHubError('PERMISSION_DENIED', 'Web Lead proxy is restricted to Lead actions.');
+    }
+    common.claimedRole = 'lead';
+  }
   switch (name) {
     case 'team_status': {
       const fullStatus = await getTeamStatus({
         ...common,
+        retroBatchId: args.retro_batch_id,
         epicId: args.epic_id || null,
         includeEvents: args.include_events !== false,
         eventLimit: typeof args.event_limit === 'number' ? args.event_limit : 10,
@@ -462,6 +485,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'epic_manage':
       return manageEpic({
+        sourceSessionId: args.source_session_id,
         ...common,
         action: args.action,
         epicId: args.epic_id,
@@ -479,6 +503,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'decision_record':
       return recordDecision({
+        sourceSessionId: args.source_session_id,
         ...common,
         action: args.action,
         epicId: args.epic_id || null,
@@ -496,6 +521,8 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'task_create':
       return createTask({
+        deliveryKind: args.delivery_kind,
+        originEventId: args.origin_event_id,
         ...common,
         epicId: args.epic_id,
         title: args.title,
@@ -530,6 +557,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'task_submit':
       return submitTask({
+        artifactRefs: args.artifact_refs,
         ...common,
         taskId: args.task_id,
         leaseToken: args.lease_token,
@@ -584,6 +612,9 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'notify_role':
       return notifyRole({
+        replyToEventId: args.reply_to_event_id,
+        retroBatchId: args.retro_batch_id,
+        sourceSessionId: args.source_session_id,
         ...common,
         targetRole: args.target_role,
         message: args.message,
@@ -658,7 +689,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
     }
 
     if (method === 'tools/list') {
-      return makeRpcResult(id, { tools: TOOLS });
+      return makeRpcResult(id, { tools: toolsFor(env) });
     }
 
     if (method === 'tools/call') {
@@ -677,7 +708,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                 mcp_runtime: {
                   version: SERVER_INFO.version,
                   pid: process.pid,
-                  tool_count: TOOLS.length,
+                  tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
                   stale_on_disk: isStaleOnDisk,
                   ...(isStaleOnDisk

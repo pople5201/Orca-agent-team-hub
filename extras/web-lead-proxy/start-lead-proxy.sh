@@ -20,6 +20,7 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 {
   "mcpServers": {
     "team-hub": {
+      "env": { "TEAM_HUB_WEB_LEAD": "1" },
       "command": "node",
       "args": [
         "--no-warnings",
@@ -40,6 +41,7 @@ fi
 
 echo "[web-lead-proxy] Starting SSE proxy on http://localhost:${PORT}/sse"
 echo "[web-lead-proxy] Config: ${CONFIG_FILE}"
+export TEAM_HUB_WEB_LEAD=1
 exec npx -y @srbhptl39/mcp-superassistant-proxy@latest \
   --config "$CONFIG_FILE" \
   --port "$PORT" \

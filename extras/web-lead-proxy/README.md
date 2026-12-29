@@ -15,4 +15,6 @@ chmod +x extras/web-lead-proxy/start-lead-proxy.sh
 ./extras/web-lead-proxy/start-lead-proxy.sh
 ```
 
-Then point your browser MCP extension to `http://localhost:3006/sse` and switch your Lead's channel to **Web / Browser** inside the Team-Hub sidebar panel (switchable back to Orca native chat anytime).
+Point the extension to the local SSE endpoint and register a dedicated HTTPS conversation URL for this project's Lead. The companion sets TEAM_HUB_WEB_LEAD=1. The Team-Hub server then exposes only five Lead tools. Treat the extension as trusted local software. This flag identifies a channel and does not authenticate a browser tab.
+
+For web returns, the agent must own the named ego-browser space `team-hub-gemini-leads` with the exact registered URL open. Do not claim a personal space. A draft, active generation, uncertain receipt or human control suspends delivery. The project can keep using its native Orca Lead conversations at the same time.

@@ -376,9 +376,18 @@ CREATE TABLE IF NOT EXISTS member_profiles (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS retro_batches (
+  id TEXT PRIMARY KEY,
+  task_ids_json TEXT NOT NULL,
+  report TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS pending_deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   target_role TEXT NOT NULL CHECK(length(target_role) BETWEEN 2 AND 32 AND target_role NOT IN ('human','system','all')),
+  target_session_id TEXT,
   trigger_event_id INTEGER,
   dedup_key TEXT,
   subject TEXT NOT NULL,
@@ -440,6 +449,7 @@ CREATE INDEX IF NOT EXISTS idx_task_comments_task ON task_comments(task_id, id D
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status, epic_id);
 CREATE INDEX IF NOT EXISTS idx_pending_deliveries_role_status ON pending_deliveries(target_role, status, id ASC);
+CREATE INDEX IF NOT EXISTS idx_lead_history ON events(actor_role, event_type, id DESC);
 CREATE INDEX IF NOT EXISTS idx_human_decisions_status ON human_decisions(status, created_at DESC);
 `;
 
@@ -619,14 +629,32 @@ function initializeDatabase(db, projectMeta, nowIso) {
     }
   }
 
-  // Rebuild legacy v1/v2 tables that still carry hardcoded role IN ('claude_ui',...) CHECK constraints
   migrateLegacyRoleCheckConstraints(db);
+
+  // Recheck after acquiring the lock. Multiple CLI clients may upgrade a v4
+  // project simultaneously. Old queues and existing tasks keep their meaning.
+  runImmediateTransaction(db, (tx) => {
+    const ensureColumn = (table, column, definition) => {
+      if (!tx.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) {
+        tx.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn('pending_deliveries', 'target_session_id', 'TEXT');
+    ensureColumn('tasks', 'delivery_kind', "TEXT NOT NULL DEFAULT 'code' CHECK(delivery_kind IN ('code','artifact'))");
+    ensureColumn('tasks', 'origin_event_id', 'INTEGER REFERENCES events(id)');
+    tx.exec(`CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_deliveries(target_role, status, target_session_id, id)`);
+    // No surprise retrospective flood for projects with years of history.
+    tx.prepare(`INSERT OR IGNORE INTO meta (key,value,updated_at)
+      VALUES ('retro_cursor', (SELECT COALESCE(MAX(id),0) FROM events), ?)`).run(nowIso);
+    tx.prepare(`INSERT OR IGNORE INTO meta (key,value,updated_at)
+      SELECT 'architecture_cursor',value,? FROM meta WHERE key='retro_cursor'`).run(nowIso);
+  });
 
   const upsertMeta = db.prepare(
     `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   );
-  upsertMeta.run('schema_version', '4', nowIso);
+  upsertMeta.run('schema_version', '5', nowIso);
   if (projectMeta?.projectId) upsertMeta.run('project_id', projectMeta.projectId, nowIso);
   if (projectMeta?.name) upsertMeta.run('project_name', projectMeta.name, nowIso);
   if (projectMeta?.repoRoot) upsertMeta.run('repo_root', projectMeta.repoRoot, nowIso);

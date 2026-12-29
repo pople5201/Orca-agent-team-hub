@@ -1199,6 +1199,8 @@ const DASHBOARD_HTML = `<!doctype html>
         (task.file_scope?.length ? '<p><strong>文件范围：</strong><code>' + esc(task.file_scope.join(', ')) + '</code></p>' : '') +
         (task.depends_on?.length ? '<p><strong>前置依赖：</strong><code>' + esc(task.depends_on.join(', ')) + '</code></p>' : '') +
         (claimHistory.length ? '<p><strong>历史认领轨迹（防自审依据）：</strong>' + claimHistory.map(h => '<span class="pill">' + esc(h.role) + '</span>').join(' ') + '</p>' : '') +
+        (task.delivery_kind === 'artifact' ? '<p><strong>成果引用</strong> ' +
+          (task.evidence?.artifact_refs || []).map(ref => esc(ref)).join(' · ') + '</p>' : '') +
         (task.branch_name ? '<p><strong>分支 / 提交：</strong><code>' + esc(task.branch_name) + '</code> @ <code>' + esc(task.commit_sha || '-') + '</code></p>' : '') +
         (task.merge_commit_sha ? '<p><strong>合并提交：</strong><code>' + esc(task.merge_commit_sha) + '</code></p>' : '') +
         (task.review_notes ? '<p><strong>验收/操作备注：</strong>' + esc(task.review_notes) + '</p>' : '') +

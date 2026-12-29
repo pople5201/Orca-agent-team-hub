@@ -15,6 +15,7 @@ import {
 import { loadDepSyncConfig, syncWorktreeDependencies } from './deps.js';
 import { getRoleMeta, getRoleTier, normalizeRole } from './identity.js';
 import { EFFORT_LEVELS, getTemplate } from './templates.js';
+import { webAddress } from './lead-routing.js';
 import { canonicalChatId } from './context-monitor.js';
 import { TeamHubError } from './engine.js';
 
@@ -37,10 +38,10 @@ function sanitizeChatChannel(raw) {
 function sanitizeWebChatUrl(raw) {
   const cleaned = String(raw ?? '').trim().slice(0, 600);
   if (!cleaned) return '';
-  if (!/^https?:\/\//i.test(cleaned)) {
+  if (!webAddress(cleaned)) {
     throw new TeamHubError(
       'INVALID_INPUT',
-      `Invalid web_chat_url "${cleaned}". Must start with http:// or https:// (or leave blank to auto-match open Gemini tab in Ego).`
+      `Invalid web_chat_url. Must start with https:// and identify a dedicated conversation on a supported host.`
     );
   }
   return cleaned;
@@ -763,6 +764,32 @@ export async function addGitMemberToProject({
     env,
     now,
   });
+}
+
+// A retrospective needs its own identity. Do not add a checkout on upgrade,
+// for a disabled/removed role, or outside a known team worktree directory.
+export async function ensureRetroMember(projectId, { env = process.env } = {}) {
+  const project = readRegistry(env).projects?.[projectId];
+  const root = project?.worktrees?.pm;
+  if (!root || !fs.existsSync(root) || resolveProjectLocation(root).projectId !== projectId) return false;
+  const entry = await getProjectDbById(projectId, { env });
+  const db = entry?.db;
+  if (!db || !db.prepare('SELECT id FROM retro_batches WHERE completed_at IS NULL LIMIT 1').get()) return false;
+  const existing = db.prepare("SELECT * FROM member_profiles WHERE role='retro'").get();
+  if (existing) return Boolean(existing.enabled && existing.worktree_path && fs.existsSync(existing.worktree_path));
+  const removed = JSON.parse(db.prepare("SELECT value FROM meta WHERE key='removed_roles'").get()?.value || '[]');
+  const pm = db.prepare("SELECT * FROM member_profiles WHERE role='pm' AND enabled=1").get();
+  if (!pm || removed.includes('retro') || project.worktrees.retro || pm.worktree_path !== root) return false;
+  const parent = fs.realpathSync(path.dirname(root));
+  const siblings = Object.values(project.worktrees).filter(p => p && fs.existsSync(p));
+  if (!siblings.every(p => path.dirname(fs.realpathSync(p)) === parent)) return false;
+  const dest = path.join(parent, 'retro');
+  if (fs.existsSync(dest) || fs.statSync(parent).dev !== fs.statSync(project.repo_root).dev) return false;
+  const { member } = await addGitMemberToProject({
+    projectId, role: 'retro', preferredAgent: pm.preferred_agent, preferredModel: pm.preferred_model,
+    preferredEffort: pm.preferred_effort, preferredSurface: 'chat', actorSource: 'orca_worker', env,
+  });
+  return member.worktree_path === dest;
 }
 
 /**

@@ -2,7 +2,7 @@
   <img src="docs/assets/hero-banner.png" alt="Team-Hub — Multi-Model AI Dev Team Orchestration Ledger" width="100%" />
 
   <h1>Team-Hub</h1>
-  <p><strong>基于 <a href="https://github.com/stablyai/orca">Orca</a> 构建的多模型三层 AI 研发团队编排插件</strong></p>
+  <p><strong>基于 <a href="https://github.com/stablyai/orca">Orca</a> 构建的多模型 AI 团队编排插件</strong></p>
   <p>
     <code>Orca v2 Plugin</code> · <code>Lead → PM → 多职能 Workers</code> · SQLite WAL 状态机 · Git Worktree 物理隔离 · 原生 Stdio MCP &amp; 全屏 Web 看板
   </p>
@@ -29,6 +29,10 @@
 
 ---
 
+## 1.1 候选版
+
+[团队使用指南与技能选型](docs/team-model.md)说明了多窗口回报、五单复盘、非代码成果和工具取舍。Orca 负责对话和模型切换，Team-Hub 在项目账本里记录请求来源、任务、审核证据和待投递消息。下方安装链接中的 v1.0.3 为旧版，未包含这些功能。
+
 ## 💬 为什么开源这个项目？（诚邀拍砖 & 交流）
 
 目前「多 Agent 协同研发团队」整个行业都还处在摸索期，**没有任何一套 100% 完美的银弹方案**。
@@ -45,7 +49,7 @@
 
 ### 1. Orca 侧边栏插件 · 三栏多模型协同实战界面
 
-**左栏**自动按「总负责人 + 总控 ↳ 多职能子工作区」分组呈现独立 Git Worktree；**中栏**为当前角色调用 `team-hub` MCP 验收/合并工单的实时对话流；**右栏**为开箱即用的 **Team-Hub 编排面板**（实时 KPI、Epic 进度、自动唤醒开关、单主会话复用与网页总控热切换）：
+**左栏**自动按「总负责人 + 总控 ↳ 多职能子工作区」分组呈现独立 Git Worktree；**中栏**为当前角色调用 `team-hub` MCP 验收/合并工单的实时对话流；**右栏**为开箱即用的 **Team-Hub 编排面板**（实时 KPI、Epic 进度、自动唤醒开关、按发起人回报与网页负责人热切换）：
 
 <div align="center">
   <img src="docs/assets/orca-workspace-demo.png" alt="Team-Hub in Orca 3-Pane Workspace Preview" width="100%" />
@@ -74,7 +78,7 @@
 | **模型越权 / 自己审自己** | 仅靠 Prompt 叮嘱「你是后端别改架构」 | **3 级权威身份链（`.agent-role` > Git 分支 > 环境变量）**在 MCP 代码层强制鉴权；`cross_review` 物理禁止作者自审 |
 | **断线丢状态 / 死循环烧钱** | 聊天上下文断了就全忘，失败无限重试 | **SQLite WAL 原子事务账本 + 租约 TTL 自动回收 + `max_retries` 熔断自动升级 `NEEDS_LEAD`** |
 | **反复重复踩历史坑** | 每次新会话都要重新解释之前否决过的方案 | **`VETO` 否决决策账本 + 每岗持久记忆卡**，每次 `task_claim` 自动注入上下文 |
-| **疯狂新开会话导致混乱** | 每来一条通知就 spawn 一个新窗口 | **单主会话长期复用 + SQLite `pending_deliveries` 合并队列**：目标正在工作时自动攒批，空闲瞬间一次投递 |
+| **疯狂新开会话导致混乱** | 每来一条通知就 spawn 一个新窗口 | **总控与执行岗长期复用主会话 + SQLite `pending_deliveries` 合并队列**：目标正在工作时自动攒批，空闲瞬间一次投递 |
 | **安装配置地狱** | 手动改 5 份 JSON、编译原生 C++ sqlite 依赖 | **零 npm 依赖（Node 22 内置 `node:sqlite`）+ 自动生成便携 `~/.team-hub/mcp-entry.mjs` + 自动同步 `SKILL.md`** |
 
 ---
@@ -145,7 +149,7 @@ stateDiagram-v2
 | SQLite WAL 状态机账本 + 11 个 Stdio MCP 工具 | ✅ | ✅ |
 | 本地全屏 Web 看板（`127.0.0.1:3888`） | ✅ 自动托管 | ✅ 需手动 `npm run daemon` |
 | Orca 侧边栏团队编排面板 + Worktree 自动层级分组 | ✅ | ❌ |
-| 工单流转 ~2s 自动唤醒下游角色 + 单主会话长期复用 | ✅ | ❌（需手动在各终端切换触发） |
+| 工单流转 ~2s 自动唤醒下游角色 + 总控与执行岗长期复用主会话 | ✅ | ❌（需手动在各终端切换触发） |
 | 实时探测已安装 Agent / 模型 + 统一会话管理 | ✅ | ❌ |
 
 ### 方式一：在 Orca 插件市场 / Git URL 一键安装（最简 · 推荐）
@@ -214,7 +218,7 @@ cd Orca-agent-team-hub
 
 在支持原对话切换的 Orca 版本中，`team_status` 的精简成员列表按主会话返回当前的 `agent`、`model` 和 `effort`。完整状态和 `decision_record(action="list_members")` 用 `session_runtime` 表示当前配置，`preferred_*` 保留新建对话的预设。尚未生效的选择单独显示为 `staged_target`。如果无法读取 Orca 本地会话记录，Team-Hub 回退到绑定时的记录或预设。手动新开了另一条对话时，仍需主动选择「设为当前主会话」。
 
-### 5 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
+### 6 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
 
 | 模板 ID | 适用场景 | 预置职能角色 |
 | :--- | :--- | :--- |
@@ -223,31 +227,35 @@ cd Orca-agent-team-hub
 | `software_dev` | 客户端 / 中大型软件 / App（7 岗） | `lead`, `pm`, `core_be`, `client_fe`, `ui_design`, `qa_audit`, `ops_release` |
 | `research_intel` | 深度调研 / 竞品情报（5 岗） | `lead`, `pm`, `collector`, `fact_check`, `analyst_writer` |
 | `content_studio` | 内容矩阵 / 专栏创作（6 岗） | `lead`, `pm`, `topic_research`, `writer`, `visual_design`, `editor_publish` |
+| `market_ops` | 市场调研、定价与增长（6 岗） | `lead`, `pm`, `market_research`, `pricing`, `fact_check`, `growth_ops` |
+
+独立复盘岗 `retro` 在首批五单完成后按需建立并复用，不计入模板初始岗位数。
 
 ### 11 个 Stdio MCP 工具（强鉴权 + 零 stdout 污染）
 
 | 工具名 | 权限层级 | 核心职责 |
 | :--- | :--- | :--- |
 | `team_status` | 全员 | 拉取精简全局态势、自动回收超时租约、查看待办队列与活跃决策 |
-| `epic_manage` | `lead` | 立项 (`create`)、更新架构规格 (`update`)、终审收口 (`finalize_review`) |
+| `epic_manage` | `lead` | 立项 (`create`)、维护集成分支 (`set_integration_branch`)、终审收口 (`finalize_review`) |
 | `decision_record` | `lead` / 全员读 | 记录架构约束 (`ARCH`)、历史否决红线 (`VETO`)、角色持久记忆与列表查询 |
 | `task_create` | `pm` | 拆解原子工单，内置 `depends_on` DAG 环路检测、`file_scope` 与截图门禁 |
 | `task_claim` | Workers | 认领工单、签发租约 `lease_token`，自动注入 `arch_spec`、`VETO` 与共享依赖清单 |
 | `task_heartbeat` | Workers | 续约心跳并汇报阶段进展，防止长任务误判超时 |
-| `task_submit` | Workers | 提交真实 `commit_sha`、测试结果、截图证据与实现摘要 |
+| `task_submit` | Workers | 代码单提交分支与提交号，成果单提交 artifact_refs，均附摘要和验收证据 |
 | `task_review` | Workers / `pm` | 独立执行者只读盲审 (`cross_review`，严禁自审) & PM 正式验收门禁 (`pm_gate`) |
-| `task_merge` | `pm` | 登记 `integration_branch` 真实合并 SHA，自动解锁下游依赖工单与 Epic 终审 |
+| `task_merge` | `pm` | 代码单登记真实合并 SHA，成果单记录核验结论，自动解锁下游及终审 |
 | `task_arbitrate` | `lead` / `pm` | 死锁裁决、强制解锁、改派角色、废止工单、人工升级 |
-| `notify_role` | `lead` / `pm` / Workers | 写入可靠投递队列并按需唤醒目标角色主会话（支持多消息合并防轰炸） |
+| `notify_role` | `lead` / `pm` / Workers | 按发起对话分组投递交接、结果和复盘报告 |
 
 ---
 
-## 🌐 可选扩展：双通道总控（Orca 原生 ⇄ 浏览器网页 AI）
+## 🌐 可选扩展：多对话总负责人（Orca 原生与网页 AI）
 
 部分重度用户习惯用**浏览器网页版长上下文模型（如 Gemini Web / Claude Web）**担任 Tier-1 总负责人（Lead）把控架构和方向，同时让本地 Orca 里的 PM 和各路 CLI 模型写代码跑测试。
 
-Team-Hub 内置了可随时热切换的双通道能力（**100% 可选，不用可完全忽略**）：
-- 侧边栏一键在 **Orca 原生主会话** 与 **Web / 浏览器对话** 之间切换，随时回退不锁死；
+网页对话可与多个原生窗口并用。
+
+- 在当前项目登记专属对话链接。回报按工单或需求的来源投递，备用设置用于失联或旧任务。切换窗口无需重绑。
 - 仓库附带 [`extras/web-lead-proxy/`](extras/web-lead-proxy/README.md)，包含零依赖严格只读代码检查 MCP（`lead-readonly-mcp.mjs`，自动屏蔽 `.env*`、私钥与 `.local/`）及本地 SSE 代理启动脚本。
 
 ---
@@ -257,7 +265,7 @@ Team-Hub 内置了可随时热切换的双通道能力（**100% 可选，不用�
 正如开头所说，这套系统目前还在高频演进中。以下 4 个问题我自己也仍在反复权衡，非常欢迎你在 [Discussions](../../discussions) 或 [架构讨论 Issue](../../issues/new?template=architecture_discussion.md) 里分享你的看法：
 
 1. **三层架构（Lead → PM → Workers）vs 扁平 Swarm**：引入 PM 层带来极强的合并秩序和架构一致性，但也多了一跳交接延迟和 Token 成本。你的项目规模多大时觉得值得分层？
-2. **「单主会话长期复用」vs「每张工单开全新短会话」**：Team-Hub 默认优先复用每岗主会话（靠 `pending_deliveries` 排队投递）以保留项目默契，但上下文增长到 120K+ 后模型注意力的衰减该如何优雅轮换？
+2. **「总控与执行岗长期复用主会话」vs「每张工单开全新短会话」**：Team-Hub 默认优先复用每岗主会话（靠 `pending_deliveries` 排队投递）以保留项目默契，但上下文增长到 120K+ 后模型注意力的衰减该如何优雅轮换？
 3. **跨模型盲审（Cross-Review）的性价比**：目前让另一角色做只读 diff 审查 + 强制 UI 截图验收确实拦下了大量低级幻觉，还有哪些低成本、高信噪比的自动化门禁值得引入？
 4. **本地多仓库共享依赖缓存 vs 完全独立环境**：我们在 Worktree 创建时做了依赖缓存软链复用加速，但在 Monorepo / Python venv / Go workspace 场景下还有哪些边界情况？
 

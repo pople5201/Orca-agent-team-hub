@@ -559,6 +559,40 @@ export async function deleteAntigravityConversationViaCli({
   };
 }
 
+function parseSendReceipt(stdout, cleanId) {
+  let receipt;
+  try {
+    receipt = JSON.parse(stdout.trim());
+  } catch {
+    receipt = { raw: stdout.trim() };
+  }
+  if (receipt && receipt.ok === false) {
+    const code = receipt?.error?.code || 'orchestration_send_rejected';
+    const message = receipt?.error?.message || code;
+    const unreachable = /unknown|not_found|closed|gone|missing|no_such/i.test(
+      `${code} ${message}`
+    );
+    return {
+      delivered: false,
+      unreachable,
+      errorCode: code,
+      reason: message,
+      receipt,
+    };
+  }
+  const result = receipt?.result;
+  if (receipt?.ok !== true || !(result?.id || result?.messageId || result?.message?.id)) {
+    return { delivered: false, unreachable: false, uncertain: true, errorCode: 'receipt_unknown' };
+  }
+  return {
+    delivered: true,
+    unreachable: false,
+    via: 'orchestration_send',
+    sessionId: cleanId,
+    receipt,
+  };
+}
+
 export async function sendMessageToOrcaChat({
   sessionId,
   from = 'team_hub',
@@ -598,33 +632,7 @@ export async function sendMessageToOrcaChat({
       timeout: 12_000,
       env: buildCleanOrchestrationEnv(env),
     });
-    let receipt = null;
-    try {
-      receipt = JSON.parse(stdout.trim());
-    } catch {
-      receipt = { raw: stdout.trim() };
-    }
-    if (receipt && receipt.ok === false) {
-      const code = receipt?.error?.code || 'orchestration_send_rejected';
-      const message = receipt?.error?.message || code;
-      const unreachable = /unknown|not_found|closed|gone|missing|no_such/i.test(
-        `${code} ${message}`
-      );
-      return {
-        delivered: false,
-        unreachable,
-        errorCode: code,
-        reason: message,
-        receipt,
-      };
-    }
-    return {
-      delivered: true,
-      unreachable: false,
-      via: 'orchestration_send',
-      sessionId: cleanId,
-      receipt,
-    };
+    return parseSendReceipt(stdout, cleanId);
   } catch (err) {
     const rawOut = `${err?.stdout || ''}\n${err?.stderr || ''}`.trim();
     let parsedErr = null;
@@ -649,6 +657,7 @@ export async function sendMessageToOrcaChat({
       unreachable,
       errorCode: code,
       reason: message,
+      uncertain: !parsedErr && Boolean(err.killed || err.signal || err.code === 'ETIMEDOUT'),
       receipt: parsedErr,
     };
   }

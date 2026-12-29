@@ -140,6 +140,12 @@ function withReadOnlyOrcaSessionDb(orcaDbPath, fn) {
 export function lookupOrcaSessionRecord(orcaSessionId, { orcaDbPath = null, env = process.env } = {}) {
   const cleanId = canonicalChatId(orcaSessionId);
   if (!cleanId) return null;
+  return readOrcaChat(cleanId, { orcaDbPath, env })?.record ?? null;
+}
+
+// A successful query with no matching row confirms deletion. A failed
+// read must instead defer delivery until Orca's inventory is available.
+export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env } = {}) {
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
   return withReadOnlyOrcaSessionDb(dbPath, (db) => {
     const row = db
@@ -153,7 +159,7 @@ export function lookupOrcaSessionRecord(orcaSessionId, { orcaDbPath = null, env 
          LIMIT 1`
       )
       .get(cleanId);
-    return hydrateOrcaSessionRow(row);
+    return { record: hydrateOrcaSessionRow(row) };
   });
 }
 

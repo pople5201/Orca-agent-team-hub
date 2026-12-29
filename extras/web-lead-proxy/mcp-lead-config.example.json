@@ -1,6 +1,7 @@
 {
   "mcpServers": {
     "team-hub": {
+      "env": { "TEAM_HUB_WEB_LEAD": "1" },
       "command": "node",
       "args": [
         "--no-warnings",

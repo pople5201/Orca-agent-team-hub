@@ -27,6 +27,9 @@ import {
   normalizeRole,
   resolveIdentity,
 } from './identity.js';
+import { completedHandoff, leadSource, originByEvent, reportAddress, webQueue } from './lead-routing.js';
+import { collectRetro, finishRetro, readRetroEvidence, retroStatus } from './retro.js';
+import { roleGuide, RETRO_ROLE, defaultDelivery } from './playbooks.js';
 import { getTemplate, listTemplates } from './templates.js';
 
 /**
@@ -94,7 +97,7 @@ function assertLeadOrMergedPm(db, identity, actionName) {
 }
 
 function assertWorkerRole(identity, actionName) {
-  if (identity.tier !== 'worker') {
+  if (identity.tier !== 'worker' || identity.role === 'retro') {
     throw new TeamHubError(
       'PERMISSION_DENIED',
       `Role "${identity.role}" (tier="${identity.tier}") is not permitted to perform "${actionName}". Worker role required.`,
@@ -104,7 +107,7 @@ function assertWorkerRole(identity, actionName) {
 }
 
 function assertPmOrWorker(identity, actionName) {
-  if (identity.role !== 'pm' && identity.tier !== 'worker') {
+  if (identity.role === 'retro' || (identity.role !== 'pm' && identity.tier !== 'worker')) {
     throw new TeamHubError(
       'PERMISSION_DENIED',
       `Role "${identity.role}" is not permitted to perform "${actionName}". Allowed: pm or worker roles.`,
@@ -241,6 +244,7 @@ export function enqueuePendingDelivery(
   db,
   {
     targetRole,
+    targetSessionId = null,
     triggerEventId = null,
     dedupKey = null,
     subject = 'Team-Hub 交接通知',
@@ -255,6 +259,13 @@ export function enqueuePendingDelivery(
   if (!normRole || !cleanBody) return null;
   const cleanSubject = String(subject || `Team-Hub · ${normRole}`).trim().slice(0, 160);
   const cleanDedup = dedupKey ? String(dedupKey).trim().slice(0, 160) : null;
+  let cleanTargetSession = canonicalChatId(targetSessionId) || null;
+  if (!cleanTargetSession && normRole === 'lead' && triggerEventId) {
+    const ev = db.prepare('SELECT epic_id,task_id FROM events WHERE id=?').get(triggerEventId);
+    if (ev?.task_id || ev?.epic_id) {
+      cleanTargetSession = reportAddress(db, { taskId: ev.task_id, epicId: ev.epic_id });
+    }
+  }
   const urgentInt = urgent ? 1 : 0;
   // Never allow rotate_requested=1 for governance roles even in queue rows
   const rotateInt = rotateRequested && !isGovernanceRole(normRole) ? 1 : 0;
@@ -262,11 +273,12 @@ export function enqueuePendingDelivery(
   if (cleanDedup) {
     const existing = db
       .prepare(
-        `SELECT id, urgent, rotate_requested FROM pending_deliveries
+        `SELECT id, urgent, rotate_requested, target_session_id FROM pending_deliveries
          WHERE target_role = ? AND status = 'QUEUED' AND dedup_key = ?
+           AND target_session_id IS ?
          ORDER BY id DESC LIMIT 1`
       )
-      .get(normRole, cleanDedup);
+      .get(normRole, cleanDedup, cleanTargetSession);
     if (existing) {
       db.prepare(
         `UPDATE pending_deliveries
@@ -285,12 +297,13 @@ export function enqueuePendingDelivery(
   const ins = db
     .prepare(
       `INSERT INTO pending_deliveries (
-         target_role, trigger_event_id, dedup_key, subject, body,
+         target_role, target_session_id, trigger_event_id, dedup_key, subject, body,
          urgent, rotate_requested, status, attempts, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?)`
     )
     .run(
       normRole,
+      cleanTargetSession,
       triggerEventId,
       cleanDedup,
       cleanSubject,
@@ -357,7 +370,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     }
 
     const mDispatch = key.match(
-      /^(?:task:(TASK-\d+):(?:created|unblocked|rework)|reconcile:ready:(TASK-\d+))/
+      /^(?:task:(TASK-\d+):(?:created|unblocked|unlocked|ready|rework)|reconcile:ready:(TASK-\d+))/
     );
     if (!obsolete && mDispatch) {
       const tid = mDispatch[1] || mDispatch[2];
@@ -395,7 +408,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     }
 
     const mNotify = key.match(/^notify:(\d+)$/);
-    if (!obsolete && mNotify) {
+    if (!obsolete && mNotify && targetRole !== 'lead') {
       const evId = Number(mNotify[1]);
       const ev = db.prepare(`SELECT task_id, epic_id, created_at FROM events WHERE id = ?`).get(evId);
       if (ev?.task_id) {
@@ -413,17 +426,6 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
             )
             .get(ev.task_id, ev.created_at);
           if (newerPmAct) obsolete = true;
-        } else if (targetRole === 'lead' && t) {
-          // If Lead already arbitrated/resolved this task AFTER the notification was sent, it's superseded!
-          const newerLeadAct = db
-            .prepare(
-              `SELECT id FROM events
-               WHERE actor_role = 'lead' AND task_id = ? AND created_at > ?
-                 AND event_type IN ('TASK_ARBITRATED','TASK_CANCELLED')
-               LIMIT 1`
-            )
-            .get(ev.task_id, ev.created_at);
-          if (newerLeadAct) obsolete = true;
         } else if (t) {
           // If this worker already submitted or cross-reviewed this task AFTER the notification was queued, it's superseded!
           const newerWorkerAct = db
@@ -723,6 +725,10 @@ export function coalesceQueuedDeliveriesForRole(rows) {
   if (list.length === 0) return null;
   const ids = list.map((r) => r.id);
   const triggerEventIds = list.map((r) => r.trigger_event_id).filter(Boolean);
+  const target = list[0].target_session_id || null;
+  if (list.some(r => r.target_role !== list[0].target_role || (r.target_session_id || null) !== target)) {
+    throw new TeamHubError('MIXED_RECIPIENTS', '不能把不同对话的消息合并投递。');
+  }
   const urgent = list.some((r) => Boolean(r.urgent));
   const rotateRequested = list.some((r) => Boolean(r.rotate_requested));
 
@@ -740,6 +746,7 @@ export function coalesceQueuedDeliveriesForRole(rows) {
       ids,
       count: list.length,
       unique_count: 1,
+      target_session_id: target,
       trigger_event_id: triggerEventIds[triggerEventIds.length - 1] || null,
       subject: uniqueEntries[0].subject || 'Team-Hub 交接通知',
       body: uniqueEntries[0].body,
@@ -757,6 +764,7 @@ export function coalesceQueuedDeliveriesForRole(rows) {
     ids,
     count: list.length,
     unique_count: uniqueEntries.length,
+    target_session_id: target,
     trigger_event_id: triggerEventIds[triggerEventIds.length - 1] || null,
     subject: `Team-Hub 合并通知 (${uniqueEntries.length} 项)`,
     body: packedBody,
@@ -796,12 +804,13 @@ export function recordDeliveryAttemptError(db, ids, { errorMessage, nowIso = utc
 
 export function touchPrimarySessionUsed(db, role, { sessionId = null, nowIso = utcNow() } = {}) {
   const normRole = normalizeRole(role);
+  const cleanSession = canonicalChatId(sessionId);
   if (!normRole) return;
   db.prepare(
     `UPDATE member_profiles
      SET orca_chat_last_used_at = ?, updated_at = ?
      WHERE role = ? AND (? IS NULL OR orca_chat_session_id = ?)`
-  ).run(nowIso, nowIso, normRole, sessionId || null, sessionId || null);
+  ).run(nowIso, nowIso, normRole, cleanSession || null, cleanSession || null);
 }
 
 // Remember when a pending panel preset took effect in the existing chat. Otherwise a
@@ -937,11 +946,18 @@ function nextSequenceId(db, table, prefix) {
   return `${prefix}-${String(maxNum + 1).padStart(3, '0')}`;
 }
 
-function recordEvent(db, { epicId = null, taskId = null, actorRole, actorSource, eventType, payload = {}, nowIso }) {
+function recordEvent(
+  db,
+  { epicId = null, taskId = null, actorRole, actorSource, eventType, payload = {}, sourceSessionId = null, nowIso }
+) {
+  const cleanSourceSession = canonicalChatId(sourceSessionId);
+  const eventPayload = cleanSourceSession
+    ? { ...payload, source_session_id: cleanSourceSession }
+    : payload;
   const res = db.prepare(
     `INSERT INTO events (epic_id, task_id, actor_role, actor_source, event_type, payload_json, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(epicId, taskId, actorRole, actorSource, eventType, JSON.stringify(payload), nowIso);
+  ).run(epicId, taskId, actorRole, actorSource, eventType, JSON.stringify(eventPayload), nowIso);
   return res.lastInsertRowid;
 }
 
@@ -1052,12 +1068,13 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
 
   for (const r of tpl.roles) addRole(r.role, false);
   for (const m of stored) addRole(m.role, true);
+  if (byRole.get('pm')?.worktree_path && pendingMap.has('retro')) addRole('retro');
   for (const h of hbRows) addRole(h.role, false);
   for (const r of taskRoles) addRole(r, true);
 
   const rawMembers = orderedRoles.map((role) => {
     const meta = getRoleMeta(role);
-    const tplRole = tplRoleMap.get(role) || null;
+    const tplRole = role === 'retro' ? RETRO_ROLE : tplRoleMap.get(role) || null;
     const prof = byRole.get(role);
     const hb = hbMap.get(role);
     const manualOnly =
@@ -1103,6 +1120,7 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
       session_bound_preset: prof?.session_bound_preset || '',
       chat_channel: prof?.chat_channel === 'web_ego' ? 'web_ego' : 'orca',
       web_chat_url: prof?.web_chat_url || '',
+      web_pending_count: pendingInfo ? webQueue(listQueuedDeliveries(db, role), prof).length : 0,
       pending_delivery_count: pendingInfo ? pendingInfo.count : 0,
       pending_delivery_urgent: pendingInfo ? pendingInfo.urgent : false,
       pending_delivery_last_error: pendingInfo ? pendingInfo.last_error : null,
@@ -1428,6 +1446,7 @@ export function buildBoardSnapshot(
               file_scope: t.file_scope,
               depends_on: t.depends_on,
               branch_name: t.branch_name,
+              delivery_kind: t.delivery_kind,
               lease_token: t.lease_token,
               lease_expires_at: t.lease_expires_at,
               review_notes: t.review_notes,
@@ -1488,6 +1507,8 @@ export function buildBoardSnapshot(
     epics,
     tasks,
     my_active_tasks: myActiveTasks,
+    retro: retroStatus(db),
+    role_guide: viewerRole ? roleGuide(viewerRole, { merged: governanceMode === 'merged_pm' }) : null,
     my_member_notes: myMemberNotes,
     members,
     queues: {
@@ -1537,6 +1558,7 @@ function attachSessionRuntimes(members, env) {
  */
 export async function getTeamStatus({
   worktreePath,
+  retroBatchId = null,
   epicId = null,
   includeEvents = true,
   eventLimit = 25,
@@ -1549,8 +1571,15 @@ export async function getTeamStatus({
   const nowIso = utcNow(now);
   const entry = await getProjectDbForWorktree(worktreePath, { role: identity.role, env, now: nowIso });
 
+  if (retroBatchId != null) {
+    if (!['retro','pm'].includes(identity.role)) {
+      throw new TeamHubError('PERMISSION_DENIED', '仅独立复盘和总控可查看批次证据。');
+    }
+    return { role_guide: roleGuide(identity.role), retro_batch: readRetroEvidence(entry.db, retroBatchId) };
+  }
+
   const reclaimed = runImmediateTransaction(entry.db, (db) => {
-    const swept = sweepStaleLeasesInTx(db, {
+    const swept = identity.role === 'retro' ? [] : sweepStaleLeasesInTx(db, {
       nowIso,
       actorRole: identity.role,
       actorSource: identity.source,
@@ -1638,6 +1667,7 @@ export async function sweepProjectLeasesById(projectId, { env = process.env, now
  * Tool 2: `epic_manage`
  */
 export async function manageEpic({
+  sourceSessionId,
   worktreePath,
   action,
   epicId,
@@ -1700,6 +1730,7 @@ export async function manageEpic({
         actorSource: identity.source,
         eventType: 'EPIC_CREATED',
         payload: { title, base_branch: baseBranch, integration_branch: branch },
+        sourceSessionId: leadSource(db, identity, env, sourceSessionId),
         nowIso,
       });
       touchHeartbeat(db, identity, { status: 'online', nowIso });
@@ -1798,6 +1829,7 @@ export async function manageEpic({
  * Tool 3: `decision_record`
  */
 export async function recordDecision({
+  sourceSessionId,
   worktreePath,
   action = 'list',
   epicId = null,
@@ -1858,7 +1890,7 @@ export async function recordDecision({
         epicId: epicId || null,
         role: identity.role,
         source: 'mcp_explicit',
-        sessionId: mem?.orca_chat_session_id || null,
+        sessionId: leadSource(db, identity, env, sourceSessionId) || mem?.orca_chat_session_id || null,
         question: q,
         options: Array.isArray(options) ? options : [],
         context: rationale ? String(rationale).trim() : '',
@@ -1876,6 +1908,10 @@ export async function recordDecision({
 
   if (action === 'list_members') {
     return { identity, members: attachSessionRuntimes(listMemberProfilesFromDb(entry.db), env) };
+  }
+
+  if (identity.role === 'retro' && action === 'set_member_note') {
+    throw new TeamHubError('PERMISSION_DENIED', '复盘岗位仅可提出建议。');
   }
 
   if (action === 'set_member_note') {
@@ -2020,6 +2056,7 @@ export async function recordDecision({
  * Tool 4: `task_create` (`pm` only)
  */
 export async function createTask({
+  deliveryKind, originEventId = null,
   worktreePath,
   epicId,
   title,
@@ -2042,7 +2079,7 @@ export async function createTask({
   assertRole(identity, ['pm'], 'task_create');
 
   const normalizedAssignee = normalizeRole(assigneeRole);
-  if (!normalizedAssignee || !isWorkerRole(normalizedAssignee)) {
+  if (!normalizedAssignee || normalizedAssignee === 'retro' || !isWorkerRole(normalizedAssignee)) {
     throw new TeamHubError(
       'INVALID_INPUT',
       `Invalid assignee_role "${assigneeRole}". Must be a valid worker role slug (cannot be "lead", "pm", or reserved).`
@@ -2123,6 +2160,9 @@ export async function createTask({
       }
     }
 
+    const kind = deliveryKind ?? defaultDelivery(getProjectTemplateId(db), normalizedAssignee);
+    if (!['code','artifact'].includes(kind)) throw new TeamHubError('INVALID_INPUT', '请选择 code 或 artifact。');
+    if (originEventId != null) originByEvent(db, originEventId, epicId, null);
     const id = nextSequenceId(db, 'tasks', 'TASK');
     if (cleanDeps.includes(id) || hasDependencyCycle(db, id, cleanDeps)) {
       throw new TeamHubError(
@@ -2135,8 +2175,8 @@ export async function createTask({
       `INSERT INTO tasks (
         id, epic_id, title, description, assignee_role, priority, status,
         auto_dispatch, requires_screenshot, file_scope, acceptance_criteria,
-        max_retries, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?)`
+        max_retries, created_by, created_at, updated_at, delivery_kind, origin_event_id
+      ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       epicId,
@@ -2151,7 +2191,7 @@ export async function createTask({
       maxRetries,
       identity.role,
       nowIso,
-      nowIso
+      nowIso, kind, originEventId
     );
 
     const insertDep = db.prepare(
@@ -2177,7 +2217,7 @@ export async function createTask({
       payload: {
         title,
         assignee_role: normalizedAssignee,
-        depends_on: cleanDeps,
+        depends_on: cleanDeps, delivery_kind: kind, origin_event_id: originEventId,
         auto_dispatch: Boolean(autoDispatch),
         requires_screenshot: Boolean(reqShot),
         rotate_session: Boolean(rotateSession),
@@ -2279,7 +2319,8 @@ export async function claimTask({
 
     const leaseToken = crypto.randomUUID();
     const claimedBy = `${identity.role}@${identity.worktreeRoot}`;
-    const effectiveBranch = branchName || identity.branch || `team/${identity.role}`;
+    const effectiveBranch = candidate.delivery_kind === 'artifact' ? null :
+      branchName || identity.branch || `team/${identity.role}`;
 
     const updateRes = db
       .prepare(
@@ -2448,10 +2489,26 @@ export async function heartbeatTask({
   return { identity, ...updated };
 }
 
+function submissionIdentity(task, branchName, commitSha, refs) {
+  if (task.delivery_kind === 'artifact') {
+    if (!refs.length || refs.length > 20 || refs.some(r => r.length > 1024)) {
+      throw new TeamHubError('INVALID_INPUT', '成果工单须附 1 至 20 条可核验的文件或来源引用 artifact_refs。');
+    }
+    return { artifact: true, branch: null, sha: null };
+  }
+  const branch = String(branchName || '').trim();
+  const sha = String(commitSha || '').trim();
+  if (!branch || !SHA_PATTERN.test(sha)) {
+    throw new TeamHubError('INVALID_INPUT', '代码工单须附 branch_name 和有效 commit_sha。');
+  }
+  return { artifact: false, branch, sha };
+}
+
 /**
  * Tool 7: `task_submit` (Workers only)
  */
 export async function submitTask({
+  artifactRefs = [],
   worktreePath,
   taskId,
   leaseToken,
@@ -2473,18 +2530,11 @@ export async function submitTask({
   assertWorkerRole(identity, 'task_submit');
   assertAgySeoForeground(identity, 'task_submit');
 
-  if (!taskId || !leaseToken || !branchName || !commitSha || !summary) {
-    throw new TeamHubError(
-      'INVALID_INPUT',
-      'task_submit requires task_id, lease_token, branch_name, commit_sha, and summary.'
-    );
+  if (!taskId || !leaseToken || !String(summary || '').trim()) {
+    throw new TeamHubError('INVALID_INPUT', 'task_submit requires task_id, lease_token and summary.');
   }
-  if (!SHA_PATTERN.test(String(commitSha).trim())) {
-    throw new TeamHubError(
-      'INVALID_INPUT',
-      `Invalid commit_sha "${commitSha}". Must be 7-40 hex characters.`
-    );
-  }
+  const refs = Array.isArray(artifactRefs) ? artifactRefs
+    .filter(r => typeof r === 'string').map(r => r.trim()).filter(Boolean) : [];
 
   const cleanScreenshots = Array.isArray(screenshots)
     ? screenshots.map((s) => String(s).trim()).filter(Boolean)
@@ -2521,7 +2571,9 @@ export async function submitTask({
       );
     }
 
+    const { branch, sha, artifact } = submissionIdentity(task, branchName, commitSha, refs);
     const evidence = {
+      ...(artifact ? { artifact_refs: refs } : {}),
       tests_passed: testsPassed,
       test_command: testCommand,
       screenshots: cleanScreenshots,
@@ -2547,8 +2599,8 @@ export async function submitTask({
            updated_at = ?
        WHERE id = ?`
     ).run(
-      String(branchName).trim(),
-      String(commitSha).trim(),
+      branch,
+      sha,
       String(summary).trim(),
       JSON.stringify(evidence),
       nowIso,
@@ -2562,8 +2614,7 @@ export async function submitTask({
       actorSource: identity.source,
       eventType: 'TASK_SUBMITTED',
       payload: {
-        branch_name: String(branchName).trim(),
-        commit_sha: String(commitSha).trim(),
+        branch_name: branch, commit_sha: sha, delivery_kind: task.delivery_kind,
         tests_passed: testsPassed,
         screenshot_count: cleanScreenshots.length,
       },
@@ -2765,15 +2816,7 @@ export async function mergeTask({
   const identity = wrapIdentity({ worktreePath, claimedRole, executionMode, env });
   assertRole(identity, ['pm'], 'task_merge');
 
-  if (!taskId || !mergeCommitSha) {
-    throw new TeamHubError('INVALID_INPUT', 'task_merge requires task_id and merge_commit_sha.');
-  }
-  if (!SHA_PATTERN.test(String(mergeCommitSha).trim())) {
-    throw new TeamHubError(
-      'INVALID_INPUT',
-      `Invalid merge_commit_sha "${mergeCommitSha}". Must be 7-40 hex characters.`
-    );
-  }
+  if (!taskId) throw new TeamHubError('INVALID_INPUT', 'task_merge requires task_id.');
 
   const nowIso = utcNow(now);
   const entry = await getProjectDbForWorktree(worktreePath, { role: identity.role, env, now: nowIso });
@@ -2781,6 +2824,14 @@ export async function mergeTask({
   const result = runImmediateTransaction(entry.db, (db) => {
     const task = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId);
     if (!task) throw new TeamHubError('NOT_FOUND', `Task "${taskId}" not found.`);
+    const artifact = task.delivery_kind === 'artifact';
+    const mergeSha = artifact ? null : String(mergeCommitSha || '').trim();
+    if (!artifact && !SHA_PATTERN.test(mergeSha)) {
+      throw new TeamHubError('INVALID_INPUT', '代码合并须提供有效 merge_commit_sha。');
+    }
+    if (artifact && !String(mergeNotes || '').trim()) {
+      throw new TeamHubError('INVALID_INPUT', '成果验收请在 merge_notes 记录核验结论。');
+    }
     if (task.status !== 'APPROVED') {
       throw new TeamHubError(
         'INVALID_STATE',
@@ -2805,7 +2856,7 @@ export async function mergeTask({
            version = version + 1,
            updated_at = ?
        WHERE id = ?`
-    ).run(String(mergeCommitSha).trim(), mergeNotes, mergeNotes, nowIso, taskId);
+    ).run(mergeSha, mergeNotes, mergeNotes, nowIso, taskId);
 
     recordEvent(db, {
       epicId: task.epic_id,
@@ -2814,12 +2865,23 @@ export async function mergeTask({
       actorSource: identity.source,
       eventType: 'TASK_MERGED',
       payload: {
-        merge_commit_sha: String(mergeCommitSha).trim(),
+        merge_commit_sha: mergeSha,
         integration_branch: epic?.integration_branch || integrationBranch,
         merge_notes: mergeNotes,
       },
       nowIso,
     });
+
+    const completed = completedHandoff(db, task);
+    if (completed) enqueuePendingDelivery(db, { ...completed, nowIso });
+
+    const batch = collectRetro(db, nowIso);
+    if (batch) {
+      enqueuePendingDelivery(db, {
+        targetRole: 'retro', dedupKey: 'retro:' + batch.id,
+        subject: batch.subject, body: batch.body, nowIso,
+      });
+    }
 
     // Find downstream tasks newly unblocked by this merge
     const allEpicTasks = db.prepare(`SELECT * FROM tasks WHERE epic_id = ?`).all(task.epic_id);
@@ -2847,6 +2909,7 @@ export async function mergeTask({
         auto_dispatch: t.auto_dispatch,
       })),
       epic_ready_for_lead: epicReadyForLead,
+      retro_batch_id: batch?.id || null,
     };
   });
 
@@ -2892,6 +2955,7 @@ export async function arbitrateTask({
   const nowIso = utcNow(now);
   const entry = await getProjectDbForWorktree(worktreePath, { role: identity.role, env, now: nowIso });
 
+  if (identity.role === 'retro') throw new TeamHubError('PERMISSION_DENIED', '复盘不能处置工单。');
   if (action === 'comment') {
     assertAgySeoForeground(identity, 'task_arbitrate(comment)', entry.db);
     const text = String(commentBody || reason || '').trim();
@@ -2999,7 +3063,7 @@ export async function arbitrateTask({
     let normalizedReassign = null;
     if (reassignRole) {
       normalizedReassign = normalizeRole(reassignRole);
-      if (!normalizedReassign || !isWorkerRole(normalizedReassign)) {
+      if (!normalizedReassign || normalizedReassign === 'retro' || !isWorkerRole(normalizedReassign)) {
         throw new TeamHubError(
           'INVALID_INPUT',
           `Invalid reassign_role "${reassignRole}". Must be a valid worker role slug.`
@@ -3179,7 +3243,7 @@ export async function arbitrateTask({
   let normalizedReassign = null;
   if (reassignRole) {
     normalizedReassign = normalizeRole(reassignRole);
-    if (!normalizedReassign || !isWorkerRole(normalizedReassign)) {
+    if (!normalizedReassign || normalizedReassign === 'retro' || !isWorkerRole(normalizedReassign)) {
       throw new TeamHubError(
         'INVALID_INPUT',
         `Invalid reassign_role "${reassignRole}". Must be a valid worker role slug.`
@@ -3296,6 +3360,7 @@ export async function arbitrateTask({
  * surfaced as a human desktop notification in interactive mode).
  */
 export async function notifyRole({
+  sourceSessionId, replyToEventId = null, retroBatchId = null,
   worktreePath,
   targetRole,
   message,
@@ -3348,6 +3413,18 @@ export async function notifyRole({
       reroutedFrom = 'lead';
     }
 
+    if (effectiveTarget === 'retro') {
+      throw new TeamHubError('PERMISSION_DENIED', '复盘对话仅接收由五单完成事件生成的批次。');
+    }
+    if (identity.role === 'retro' || retroBatchId != null) {
+      if (identity.role !== 'retro' || effectiveTarget !== 'pm' || !retroBatchId || taskId || epicId) {
+        throw new TeamHubError('PERMISSION_DENIED', '复盘仅可按批次回报总控。');
+      }
+      finishRetro(db, retroBatchId, cleanMsg, nowIso);
+    }
+    if (replyToEventId != null && (identity.role !== 'pm' || effectiveTarget !== 'lead')) {
+      throw new TeamHubError('PERMISSION_DENIED', '只有总控向总负责人汇报时可以引用交接编号。');
+    }
     const targetManual = isRoleManualOnly(db, effectiveTarget);
     if (targetManual && identity.isAutonomous) {
       throw new TeamHubError(
@@ -3365,6 +3442,7 @@ export async function notifyRole({
     if (taskId) {
       const task = db.prepare(`SELECT id, epic_id FROM tasks WHERE id = ?`).get(taskId);
       if (!task) throw new TeamHubError('NOT_FOUND', `Task "${taskId}" not found.`);
+      if (epicId && task.epic_id !== epicId) throw new TeamHubError('INVALID_INPUT', '工单与 Epic 不匹配。');
       if (!resolvedEpicId) resolvedEpicId = task.epic_id;
     }
 
@@ -3380,6 +3458,9 @@ export async function notifyRole({
     const targetLabel = targetMember?.label || getRoleMeta(effectiveTarget)?.label || effectiveTarget;
     const deliveryMode = targetManual ? 'human_desktop_notify_only' : 'orca_auto_wake';
 
+    const source = effectiveTarget === 'pm' ? leadSource(db, identity, env, sourceSessionId) : null;
+    const recipient = effectiveTarget === 'lead'
+      ? reportAddress(db, { epicId: resolvedEpicId, taskId, replyTo: replyToEventId }) : null;
     const eventId = recordEvent(db, {
       epicId: resolvedEpicId,
       taskId: taskId || null,
@@ -3387,6 +3468,8 @@ export async function notifyRole({
       actorSource: identity.source,
       eventType: 'ROLE_NOTIFY_REQUESTED',
       payload: {
+        queued: true, reply_to_event_id: replyToEventId, retro_batch_id: retroBatchId,
+        ...(source ? { source_session_id: source } : {}),
         from_role: identity.role,
         target_role: effectiveTarget,
         rerouted_from: reroutedFrom,
@@ -3398,6 +3481,15 @@ export async function notifyRole({
         delivery_mode: deliveryMode,
       },
       nowIso,
+    });
+    // Store the request and its addressed outbox row atomically, including
+    // unscoped handoffs and reports on tasks which are already complete.
+    const context = [identity.role, resolvedEpicId, taskId, retroBatchId].filter(Boolean).join(' · ');
+    const hint = source ? `\n回报时引用 reply_to_event_id=${eventId}。新拆工单可带 origin_event_id=${eventId}。` : '';
+    enqueuePendingDelivery(db, {
+      targetRole: effectiveTarget, targetSessionId: recipient, triggerEventId: eventId,
+      dedupKey: `notify:${eventId}`, subject: `来自 ${context} 的交接`,
+      body: `${cleanMsg}（发起方 ${context}）${hint}`, urgent, rotateRequested: rotateSession, nowIso,
     });
     touchHeartbeat(db, identity, { status: 'online', nowIso });
 
@@ -3454,7 +3546,7 @@ export async function humanForceUnlockTask({
   let normalizedReassign = null;
   if (reassignRole) {
     normalizedReassign = normalizeRole(reassignRole);
-    if (!normalizedReassign || !isWorkerRole(normalizedReassign)) {
+    if (!normalizedReassign || normalizedReassign === 'retro' || !isWorkerRole(normalizedReassign)) {
       throw new TeamHubError(
         'INVALID_INPUT',
         `Invalid reassign_role "${reassignRole}". Must be a valid worker role slug.`
@@ -3548,7 +3640,7 @@ export async function humanArbitrateTask({
   let normalizedReassign = null;
   if (reassignRole) {
     normalizedReassign = normalizeRole(reassignRole);
-    if (!normalizedReassign || !isWorkerRole(normalizedReassign)) {
+    if (!normalizedReassign || normalizedReassign === 'retro' || !isWorkerRole(normalizedReassign)) {
       throw new TeamHubError(
         'INVALID_INPUT',
         `Invalid reassign_role "${reassignRole}". Must be a valid worker role slug.`
@@ -3809,6 +3901,7 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     id: t.id,
     epic_id: t.epic_id,
     title: clipText(t.title, 180),
+    delivery_kind: t.delivery_kind || 'code',
     status: t.status,
     priority: t.priority,
     version: t.version || 1,
@@ -3847,6 +3940,7 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     governance_mode: board.governance_mode || 'three_tier',
     top_governance_role: board.top_governance_role || 'lead',
     governance_note: board.governance_note || null,
+    retro: board.retro || null,
     templates: board.templates,
     dep_sync_config: board.dep_sync_config,
     counts: board.counts,
@@ -3900,7 +3994,7 @@ export function compactTeamStatusForMcp(
   { epicId = null, includeHistory = false, maxChars = 15_500 } = {}
 ) {
   if (!status || typeof status !== 'object') return status;
-  if (includeHistory) return status;
+  if (includeHistory || status.retro_batch) return status;
 
   const isClosedEpic = (e) => e.status === 'APPROVED' || e.status === 'ARCHIVED';
   const isTerminalTask = (t) => t.status === 'MERGED' || t.status === 'CANCELLED';
@@ -3955,6 +4049,8 @@ export function compactTeamStatusForMcp(
         id: t.id,
         epic_id: t.epic_id,
         title: clipText(t.title, 140),
+        delivery_kind: t.delivery_kind || 'code',
+        ...(t.evidence?.artifact_refs ? { artifact_refs: t.evidence.artifact_refs.slice(0, 6) } : {}),
         status: t.status,
         assignee_role: t.assignee_role,
         priority: t.priority,
@@ -4092,6 +4188,8 @@ export function compactTeamStatusForMcp(
     epics: [...activeEpics, ...closedEpics.slice(0, 3)],
     tasks: focusedTasks,
     my_active_tasks: status.my_active_tasks || [],
+    retro: status.retro || null,
+    role_guide: status.role_guide || null,
     ...(status.my_member_notes ? { my_member_notes: clipText(status.my_member_notes, 400) } : {}),
     members,
     queues: status.queues,

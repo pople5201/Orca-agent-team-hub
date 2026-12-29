@@ -29,6 +29,10 @@
 
 ---
 
+## Version 1.1 release candidate
+
+The [team guide](docs/team-model.md) covers per-request Lead replies, independent reviews every five completed tasks, and evidence-based delivery for research, content and pricing. Native chats and a pinned web conversation can coexist. PM and workers continue to reuse their dedicated chats. The v1.0.3 installation example below points to an older release.
+
 ## 💬 Why Open-Source This? (Feedback & Critiques Welcome!)
 
 Multi-agent software engineering is still in its early exploration era — **there is no single 100% proven playbook yet**.
@@ -125,7 +129,7 @@ flowchart LR
 | SQLite WAL ledger + 11 Stdio MCP tools | ✅ | ✅ |
 | Full-screen local Web Board (`127.0.0.1:3888`) | ✅ Auto-hosted | ✅ Manual `npm run daemon` |
 | Orca sidebar panel + auto worktree hierarchy grouping | ✅ | ❌ |
-| ~2s handoff auto-wake + single primary session reuse | ✅ | ❌ (manual handoffs) |
+| ~2s handoff auto-wake, per-request Lead replies and PM/worker chat reuse | ✅ | ❌ (manual handoffs) |
 | Live Agent/model discovery + unified session manager | ✅ | ❌ |
 
 ### Option A: Install from Orca Plugins Marketplace or Git URL (Recommended)
