@@ -141,6 +141,20 @@ export const PROJECT_TEMPLATES = Object.freeze({
     ],
   },
 
+  core_team: {
+    id: 'core_team',
+    name: '核心团队 · 专业岗按需加入',
+    description: '先开总负责人、总控和基础执行岗。需要调研、定价、设计或审查时，总控再指派专业岗。首批五单完成后建立独立复盘对话。',
+    roles: [
+      ['lead','总负责人','明确目标和取舍，小事直接推进，大事交你决定。'],
+      ['pm','总控','将目标拆成可验收的工单，按需调入专业岗位。'],
+      ['general_dev','基础执行','负责可重复的基础工作与集成验证。'],
+    ].map(([role,label,description]) => ({
+      role, label, description, tier: role === 'general_dev' ? 'worker' : role,
+      requires_screenshot:false, manual_only:false, default_checked:true,
+    })),
+  },
+
   lite_tool: {
     id: 'lite_tool',
     name: '轻量小工具开发（3 岗精简 · 总控兼负责人）',

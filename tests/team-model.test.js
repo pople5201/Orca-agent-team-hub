@@ -6,10 +6,11 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { closeAllDbs, getProjectDbById, runImmediateTransaction } from '../src/core/db.js';
-import { bindPrimaryChatSession, ensureRetroMember, provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
+import { bindPrimaryChatSession, ensureOnDemandMember, ensureRetroMember, provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
 import { arbitrateTask, claimTask, coalesceQueuedDeliveriesForRole, compactTeamStatusForMcp,
   createTask, enqueuePendingDelivery, getTeamStatus, listQueuedDeliveries, manageEpic, mergeTask,
-  notifyRole, pruneObsoleteQueuedDeliveries, recordDecision, reviewTask, submitTask } from '../src/core/engine.js';
+  notifyRole, pruneObsoleteQueuedDeliveries, recordDecision, resolveHumanDecision, reviewTask, submitTask } from '../src/core/engine.js';
+import { APPROVE, DECLINE, PROPOSE, SCOPES, SPECIALISTS } from '../src/core/governance.js';
 import { collectRetro } from '../src/core/retro.js';
 import { groupDeliveries, protectedLeads, recentLeads, reportAddress, selectLead, webAddress, webQueue } from '../src/core/lead-routing.js';
 import { webChatRound, selectBestMatchingWebTab } from '../src/core/ego-web-bridge.js';
@@ -17,7 +18,7 @@ import { handleJsonRpcMessage } from '../src/mcp/server.js';
 import { maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
 
 const web = 'https://gemini.google.com/u/0/app/dedicated';
-async function fixture(t) {
+async function fixture(t, template = 'market_ops') {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-test-'));
   const repo = path.join(base, 'app');
   const env = { TEAM_HUB_HOME: path.join(base, 'hub'), ORCA_USER_DATA_PATH: base, PATH: process.env.PATH };
@@ -35,8 +36,8 @@ async function fixture(t) {
   execFileSync('git', ['init', '-q', '-b', 'main', repo]);
   execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
     'commit', '--allow-empty', '-qm', 'start']);
-  const project = await provisionGitTeamProject({ repoPath: repo, templateId: 'market_ops',
-    roles: ['lead','pm','pricing','fact_check'], env });
+  const project = await provisionGitTeamProject({ repoPath: repo, templateId: template,
+    roles: template === 'market_ops' ? ['lead','pm','pricing','fact_check'] : undefined, env });
   const wt = Object.fromEntries(project.members.map(m => [m.role, m.worktree_path]));
   const projectId = project.project_id;
   const { db } = await getProjectDbById(projectId, { env });
@@ -437,4 +438,156 @@ test('a second publisher in the same Epic gets one scoped result as soon as thei
   assert.match(result.body,/market 0/);
   assert.match(result.body,/market 1/);
   assert.doesNotMatch(result.body,/TASK-001/);
+});
+
+function ownerChoice(db, id, choice) {
+  return runImmediateTransaction(db, tx => resolveHumanDecision(tx, {decisionId:id, chosenOption:choice}));
+}
+async function rpc(f, role, name, args) {
+  const res=await handleJsonRpcMessage({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+    name, arguments:{worktree_path:f.wt[role],...args},
+  }},f.env);
+  const result=JSON.parse(res.result.content[0].text);
+  if(res.result.isError) throw Object.assign(new Error(result.error.message),{code:result.error.code});
+  return result;
+}
+
+test('routine research proceeds, all protected scopes wait for a positive owner choice', async t => {
+  const f=await fixture(t);
+  const {db,call,create,epic}=f;
+  const a=await epic('A');
+  await assert.rejects(rpc(f,'pm','task_create',{title:'No scope',epic_id:a,assignee_role:'pricing',description:'test'}),{code:'INVALID_INPUT'});
+  const ordinary=await create(a,{title:'调查定价和促销，只提交方案'});
+  assert.equal(ordinary.is_ready,true);
+  await assert.rejects(create(a,{decisionScope:'unchecked'}),{code:'INVALID_INPUT'});
+  const gated=[];
+  for(const decision_scope of Object.keys(SCOPES).filter(k=>k!=='routine')){
+    const {task}=await rpc(f,'pm','task_create',{assignee_role:'pricing',epic_id:a,decision_scope,title:'owner decision',description:'review the action'});
+    assert.equal(task.approval_state,'pending');
+    assert.equal(task.is_ready,false);
+    gated.push(task.id);
+  }
+  const row=await create(a,{title:'部署到生产环境'});
+  assert.equal(row.decision_scope,'release');
+  const {queues,team_policy}=await rpc(f,'pm','team_status',{});
+  assert.ok(queues.autonomous_dispatchable.every(r=>!gated.includes(r.id)));
+  assert.ok(team_policy.decision_scopes.funds);
+  const id=gated[0];
+  const vote=db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+id);
+  await assert.rejects(claimTask(call('pricing',{taskId:id})),{code:'APPROVAL_REQUIRED'});
+  await assert.rejects(notifyRole(call('pm',{taskId:id,targetRole:'pricing',message:'go'})),{code:'APPROVAL_REQUIRED'});
+  assert.throws(()=>ownerChoice(db,vote.id,'yes'),{code:'INVALID_INPUT'});
+  assert.throws(()=>db.prepare("UPDATE tasks SET status='IN_PROGRESS' WHERE id=?").run(id),/approval/);
+  ownerChoice(db,vote.id,APPROVE);
+  assert.throws(()=>ownerChoice(db,vote.id,APPROVE),{code:'INVALID_STATE'});
+  assert.ok((await claimTask(call('pricing',{taskId:id}))).claimed);
+  const second=db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+gated[1]);
+  ownerChoice(db,second.id,DECLINE);
+  await assert.rejects(claimTask(call('pricing',{taskId:gated[1]})),{code:'APPROVAL_REQUIRED'});
+  await arbitrateTask(call('pm',{taskId:row.id,action:'cancel',reason:'changed plan'}));
+  assert.equal(db.prepare("SELECT status FROM human_decisions WHERE source_key=?").get('task-gate:'+row.id).status,'DISMISSED');
+});
+
+test('the lean team only adds the requested specialist after approval, then reuses the workspace', async t=>{
+  const f=await fixture(t,'core_team');
+  const {db,wt,create,epic,projectId,env,tick,sent}=f;
+  assert.deepEqual(Object.keys(wt),['lead','pm','general_dev']);
+  const a=await epic('A');
+  await tick();
+  const first=await create(a,{assigneeRole:'pricing',decisionScope:'pricing',title:'Change live price'});
+  assert.equal(first.delivery_kind,'artifact');
+  assert.equal(first.on_demand,1);
+  await tick();
+  const profile=()=>db.prepare("SELECT * FROM member_profiles WHERE role='pricing'").get();
+  assert.equal(profile(),null);
+  assert.equal(await ensureOnDemandMember(projectId,'pricing',{env}),false);
+  const id=db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+first.id).id;
+  ownerChoice(db,id,APPROVE);
+  await tick();
+  const added=profile();
+  assert.equal(added.orca_chat_session_id,'R');
+  assert.equal(fs.readFileSync(path.join(added.worktree_path,'.agent-role'),'utf8').trim(),'pricing');
+  assert.equal(added.preferred_surface,'chat');
+  assert.equal(await ensureOnDemandMember(projectId,'pricing',{env}),true);
+  const next=await create(a,{assigneeRole:'pricing'});
+  assert.equal(next.on_demand,1);
+  assert.equal(next.delivery_kind,'artifact');
+  await tick();
+  assert.equal(profile().worktree_path,added.worktree_path);
+  assert.equal(sent().filter(([target])=>target==='launch').length,1);
+  for(const role of ['lead','pm','agy_seo','unknown','market_research','ui_design']){
+    assert.equal(await ensureOnDemandMember(projectId,role,{env}),false);
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM member_profiles').get().n,4);
+  assert.equal(SPECIALISTS.includes('ops_release'),false);
+});
+
+test('removed roles, unready dependencies and paused dispatch cannot create worktrees',async t=>{
+  const {create,epic,env,projectId,db}=await fixture(t);
+  const a=await epic('A');
+  await assert.rejects(create(a,{assigneeRole:'market_research'}),{code:'INVALID_STATE'});
+  const dependency=await create(a);
+  await create(a,{assigneeRole:'writer',dependsOn:[dependency.id]});
+  await create(a,{assigneeRole:'architecture_review',allowAutonomous:false});
+  for (const r of ['writer','architecture_review']) assert.equal(await ensureOnDemandMember(projectId,r,{env}),false);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM member_profiles').get().n,4);
+});
+
+async function withBatches(t, count) {
+  const f=await fixture(t);
+  const a=await f.epic('A'), template=await f.create(a);
+  const ids=runImmediateTransaction(f.db,tx=>{
+    const result=[], now=new Date().toISOString();
+    for(let i=1;i<=5*count;i++){
+      const id='TASK-'+(100+i);
+      tx.prepare("INSERT INTO tasks(id,epic_id,title,description,assignee_role,status,created_by,created_at,updated_at) SELECT ?,epic_id,title,description,assignee_role,'MERGED',created_by,created_at,updated_at FROM tasks WHERE id=?").run(id,template.id);
+      tx.prepare("INSERT INTO events(task_id,epic_id,actor_role,actor_source,event_type,created_at) VALUES (?,?,'pm','test','TASK_MERGED',?)").run(id,a,now);
+      if(i%5===0) result.push(collectRetro(tx,now).id);
+    }
+    return result;
+  });
+  await ensureRetroMember(f.projectId,{env:f.env});
+  f.wt.retro=f.db.prepare("SELECT worktree_path FROM member_profiles WHERE role='retro'").get().worktree_path;
+  f.report=(i,findings)=>rpc(f,'retro','notify_role',{target_role:'pm',message:'evidence in batch '+i,retro_batch_id:ids[i],findings});
+  return f;
+}
+
+test('three adjacent evidenced reviews produce a reversible PM checklist and owner-only plan, never automatic changes',async t=>{
+  const f=await withBatches(t,4);
+  const tags=['renewal','architecture'];
+  await assert.rejects(f.report(0,['arbitrary instruction']),{code:'INVALID_INPUT'});
+  await f.report(2,tags);await f.report(0,tags);
+  assert.deepEqual((await rpc(f,'pm','team_status',{})).team_policy.improvements,[]);
+  const {notification}=await f.report(1,tags);
+  assert.equal(notification.proposals.length,2);
+  await f.report(3,tags);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM improvements').get().n,2);
+  assert.equal(f.db.prepare("SELECT COUNT(*) n FROM human_decisions WHERE status='PENDING'").get().n,1);
+  const review=(role,key,verdict)=>rpc(f,role,'decision_record',{action:'review_improvement',
+    improvement_id:notification.proposals.find(item=>item.category===key).id,verdict,reason:'compare next batch'});
+  await assert.rejects(review('lead','renewal','adopt'),{code:'PERMISSION_DENIED'});
+  await assert.rejects(review('pm','architecture','adopt'),{code:'INVALID_STATE'});
+  await assert.rejects(review('retro','renewal','adopt'),{code:'PERMISSION_DENIED'});
+  const done=await review('pm','renewal','adopt');
+  assert.equal(done.checklist.length,1);
+  assert.match(done.checklist[0],/续费/);
+  const claimed=await claimTask(f.call('pricing'));
+  assert.deepEqual(claimed.project_checklist,done.checklist);
+  assert.deepEqual((await review('pm','renewal','revoke')).checklist,[]);
+  const opt=f.db.prepare("SELECT id FROM human_decisions WHERE source_key LIKE 'proposal-gate:%'").get();
+  ownerChoice(f.db,opt.id,PROPOSE);
+  assert.equal(f.db.prepare("SELECT status FROM improvements WHERE category='architecture'").get().status,'PLAN_ONLY');
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM decisions').get().n,0);
+});
+
+test('a clean batch breaks recurrence, PM may decline and project history survives reopen',async t=>{
+  const f=await withBatches(t,5);
+  for(const [i,issues] of [['sources'],[],['sources'],['sources']].entries())await f.report(i,issues);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM improvements').get().n,0);
+  const {notification}=await f.report(4,['sources']);
+  closeAllDbs();
+  const pm=await rpc(f,'pm','decision_record',{action:'review_improvement',
+    improvement_id:notification.proposals[0].id,verdict:'dismiss',reason:'discussed'});
+  assert.deepEqual(pm.checklist,[]);
+  assert.equal(pm.proposal.status,'DECLINED');
 });

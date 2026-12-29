@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveProjectLocation } from './db.js';
-import { RETRO_ROLE } from './playbooks.js';
+import { ARCHITECTURE_ROLE, RETRO_ROLE } from './playbooks.js';
 import { RESERVED_ROLES, findRoleTemplateMeta } from './templates.js';
 
 /**
@@ -148,7 +148,7 @@ export function getRoleMeta(role) {
   const norm = normalizeRole(role);
   if (!norm) return null;
   if (ROLE_META[norm]) return ROLE_META[norm];
-  const tplMeta = norm === 'retro' ? RETRO_ROLE : findRoleTemplateMeta(norm);
+  const tplMeta = norm === 'retro' ? RETRO_ROLE : norm === 'architecture_review' ? ARCHITECTURE_ROLE : findRoleTemplateMeta(norm);
   if (tplMeta) {
     return {
       role: norm,

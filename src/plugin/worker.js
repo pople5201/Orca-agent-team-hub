@@ -70,7 +70,7 @@ import {
   bindPrimaryChatSession,
   bindWorktreeToRole,
   deleteTeamProject,
-  ensureRetroMember,
+  ensureOnDemandMember,
   inspectGitRepoBaseRef,
   provisionGitTeamProject,
   removeMemberFromProject,
@@ -92,6 +92,7 @@ import {
   pushMessageToEgoWebChat,
 } from '../core/ego-web-bridge.js';
 import { protectedLeads, groupDeliveries, recentLeads, reportAddress, selectLead, webAddress, webQueue } from '../core/lead-routing.js';
+import { isGate, SPECIALISTS } from '../core/governance.js';
 import { roleGuide } from '../core/playbooks.js';
 import { getTemplate } from '../core/templates.js';
 import { applyProjectWorktreeLayout } from '../core/worktree-layout.js';
@@ -1536,16 +1537,17 @@ async function drainPendingDeliveries(orca, { projectId = null, targetRole = nul
           if (pruned.pruned_ids.length > 0) {
             anyChanged = true;
           }
-          const scheduled = role === 'retro' || pruned.kept_rows.some(r => r.dedup_key?.startsWith('handoff:'));
+          const specialist = SPECIALISTS.includes(role);
+          const scheduled = specialist || role === 'retro' || pruned.kept_rows.some(r => r.dedup_key?.startsWith('handoff:'));
           const auto = !scheduled || (await readPluginSettings(orca)).autoWakeOnHandoff;
           const eligible = pruned.kept_rows.filter(r => r.last_error !== 'receipt_unknown' &&
             (auto || !r.dedup_key?.startsWith('handoff:')));
-          if (role === 'retro') {
-            if (!eligible.length || !auto) continue;
-            const exists = entry.db.prepare("SELECT role FROM member_profiles WHERE role='retro'").get();
+          if (!eligible.length || (role === 'retro' && !auto)) continue;
+          if (role === 'retro' || specialist) {
+            const exists = entry.db.prepare('SELECT role FROM member_profiles WHERE role=?').get(role);
             if (!exists) {
-              if (!await ensureRetroMember(p.project_id)) continue;
-              await applyLayoutAfterProvision(orca, p.project_id, ['retro']);
+              if (!auto || !await ensureOnDemandMember(p.project_id,role)) continue;
+              await applyLayoutAfterProvision(orca,p.project_id,[role]);
             }
           }
           for (const rows of groupDeliveries(eligible)) {
@@ -1745,7 +1747,7 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
                 triggerEventId: ev.id,
               });
             }
-          } else if (ev.event_type === 'TASK_CREATED' && ev.task_id) {
+          } else if (['TASK_CREATED','TASK_OWNER_APPROVED'].includes(ev.event_type) && ev.task_id) {
             const snap = await getProjectBoardById(p.project_id, { includeEvents: false, sweep: false });
             const createdTask = (snap.tasks || []).find((t) => t.id === ev.task_id);
             if (createdTask?.is_ready && (createdTask.auto_dispatch || createdTask.manual_only)) {
@@ -3748,6 +3750,12 @@ export default async function activate(orca) {
           .get(decisionId);
         if (!existing) throw new Error(`未找到待拍板记录 ${decisionId}。`);
 
+        if (isGate(existing)) {
+          const decision = runImmediateTransaction(entry.db, tx =>
+            resolveHumanDecision(tx,{decisionId, chosenOption, status:'ANSWERED'}));
+          orca.panels.post('team-hub.updated',{reason:'gate_decided',projectId,decisionId});
+          return {decision, via:'project_ledger', delivered:false};
+        }
         const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, existing.role);
         const nowIso = utcNow();
         if (existing.status !== 'PENDING') throw new Error('该决定已处理。');

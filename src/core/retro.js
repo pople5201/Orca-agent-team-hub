@@ -1,3 +1,4 @@
+import { collectProposals, normalizeFindings } from './governance.js';
 import { createHash } from 'node:crypto';
 
 // Transactional projection over successful completions. Never count a
@@ -43,6 +44,7 @@ export function collectRetro(db, nowIso) {
       `独立复盘批次 ${id}，请按 /retro 审核下列五项，逐条核对验收证据与返工原因。`,
       ...rows.map(r => `${r.task_id} · ${r.epic_id} · ${r.title.slice(0, 110)}`),
       architectureHint(db, nowIso),
+      '只把本批有证据的问题编码写入 notify_role 的 findings 数组。没有问题传 []。报告中附工单编号与依据。',
       '用 team_status 传入本批 retro_batch_id 查阅证据。按影响列问题、依据、建议及下批验证办法，允许零问题。',
       `仅用 notify_role(target_role="pm",retro_batch_id="${id}",message="复盘报告") 回报一次，不得改代码或自动修改团队规则。`,
     ].filter(Boolean).join('\n'),
@@ -81,10 +83,12 @@ export function retroStatus(db) {
   };
 }
 
-export function finishRetro(db, id, report, nowIso) {
-  const done = db.prepare(`UPDATE retro_batches SET report=?,completed_at=?
-    WHERE id=? AND completed_at IS NULL`).run(report, nowIso, id);
+export function finishRetro(db, id, report, nowIso, categories = []) {
+  const issues = normalizeFindings(categories);
+  const done = db.prepare(`UPDATE retro_batches SET report=?,completed_at=?,findings_json=?
+    WHERE id=? AND completed_at IS NULL`).run(report, nowIso, JSON.stringify(issues), id);
   if (!done.changes) throw Object.assign(new Error('复盘批次不存在或已经回报。'), { code: 'INVALID_STATE' });
   db.prepare(`UPDATE pending_deliveries SET status='CANCELLED',updated_at=?
     WHERE target_role='retro' AND dedup_key=? AND status='QUEUED'`).run(nowIso, 'retro:' + id);
+  return collectProposals(db, id, issues, nowIso);
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
 import { getLatestMcpSourceMtimeMs } from '../core/catalog.js';
 import { closeAllDbs } from '../core/db.js';
 import {
@@ -30,7 +31,7 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.4.0',
+  version: '1.5.0',
 };
 
 const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
@@ -132,7 +133,7 @@ export const TOOLS = [
   {
     name: 'decision_record',
     description:
-      'Manage architectural norms, historical VETO decisions, durable member memory cards, and urgent human decision prompts. `add`/`supersede` are LEAD-only in 3-tier mode (and open to PM in 2-tier merged mode when no `lead` exists); `ask_human` (LEAD/PM) pins a high-priority attention banner + desktop notification + status bar alert asking the human user to choose/approve; `set_member_note` updates durable per-role notes; `list`, `list_members` & `list_human_decisions` are open to all roles.',
+      'PM only: review_improvement with improvement_id, verdict and reason. Manage architectural norms, historical VETO decisions, durable member memory cards, and urgent human decision prompts. `add`/`supersede` are LEAD-only in 3-tier mode (and open to PM in 2-tier merged mode when no `lead` exists); `ask_human` (LEAD/PM) pins a high-priority attention banner + desktop notification + status bar alert asking the human user to choose/approve; `set_member_note` updates durable per-role notes; `list`, `list_members` & `list_human_decisions` are open to all roles.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -150,10 +151,13 @@ export const TOOLS = [
             'list_members',
             'ask_human',
             'list_human_decisions',
+            'review_improvement',
           ],
         },
         epic_id: { type: 'string' },
         decision_id: { type: 'string' },
+        improvement_id: { type: 'string' },
+        verdict: { type: 'string', enum:['adopt','dismiss','revoke'] },
         title: {
           type: 'string',
           description: 'Decision title (for add) or concise question requiring human approval/choice (for ask_human).',
@@ -193,13 +197,15 @@ export const TOOLS = [
   {
     name: 'task_create',
     description:
-      'PM-only: Create an atomic worker ticket with prerequisite DAG dependencies (`depends_on`), file_scope anti-conflict boundaries, and screenshot gating. Supports any functional worker role slug (template or custom). `agy_seo` and any manual_only role are forced to auto_dispatch=false.',
+      'PM-only: Create an atomic worker ticket with prerequisite DAG dependencies (`depends_on`), file_scope anti-conflict boundaries, and screenshot gating. For on-demand staffing, name a specialist as assignee_role. Other existing roles are supported. Specialists: ' + SPECIALISTS.join(', ') + '. `agy_seo` and any manual_only role are forced to auto_dispatch=false.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['worktree_path', 'epic_id', 'title', 'description', 'assignee_role'],
+      required: ['worktree_path', 'epic_id', 'title', 'description', 'assignee_role', 'decision_scope'],
       properties: {
         delivery_kind: { type: 'string', enum: ['code','artifact'], description: 'Research, content and market teams default to artifact. Use code for software.' },
+        decision_scope: { type:'string', enum:Object.keys(SCOPES),
+          description:'Only low-impact reversible work is routine. Declare consequential decisions for owner approval. ' + JSON.stringify(SCOPES) },
         origin_event_id: { type: 'integer', minimum: 1, description: 'Optional Lead handoff that originated this task.' },
         ...COMMON_AUTH_PROPS,
         epic_id: { type: 'string' },
@@ -405,6 +411,8 @@ export const TOOLS = [
       properties: {
         reply_to_event_id: { type: 'integer', minimum: 1, description: 'PM reply to an exact Lead handoff, including unscoped messages.' },
         retro_batch_id: { type: 'string', description: 'Required for a retrospective report to PM.' },
+        findings: { type:'array', uniqueItems:true, items:{ type:'string', enum:Object.keys(FINDINGS) },
+          description:'Retro to PM only. Report evidenced categories for this batch. ' + JSON.stringify(FINDINGS) },
         source_session_id: SOURCE,
         ...COMMON_AUTH_PROPS,
         target_role: {
@@ -508,6 +516,7 @@ async function dispatchTool(name, args, env = process.env) {
         action: args.action,
         epicId: args.epic_id || null,
         decisionId: args.decision_id,
+        improvementId:args.improvement_id, verdict:args.verdict,
         title: args.title,
         decisionType: args.decision_type || 'ARCHITECTURE',
         rationale: args.rationale,
@@ -520,9 +529,13 @@ async function dispatchTool(name, args, env = process.env) {
       });
 
     case 'task_create':
+      if (typeof args.decision_scope !== 'string' || !Object.hasOwn(SCOPES, args.decision_scope)) {
+        throw new TeamHubError('INVALID_INPUT','建单须明确 decision_scope。已授权、可撤回的小事选 routine，重大决定必须指定对应类别。');
+      }
       return createTask({
         deliveryKind: args.delivery_kind,
         originEventId: args.origin_event_id,
+        decisionScope:args.decision_scope,
         ...common,
         epicId: args.epic_id,
         title: args.title,
@@ -613,6 +626,7 @@ async function dispatchTool(name, args, env = process.env) {
     case 'notify_role':
       return notifyRole({
         replyToEventId: args.reply_to_event_id,
+        findings:args.findings,
         retroBatchId: args.retro_batch_id,
         sourceSessionId: args.source_session_id,
         ...common,

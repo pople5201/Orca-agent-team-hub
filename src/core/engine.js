@@ -28,6 +28,10 @@ import {
   resolveIdentity,
 } from './identity.js';
 import { completedHandoff, leadSource, originByEvent, reportAddress, webQueue } from './lead-routing.js';
+import {
+  DECLINE, PROPOSE, FINDINGS, SCOPES, SPECIALISTS, classifyScope, held, improvements,
+  isGate, projectChecklist, requestGate, reviewImprovement, settleGate,
+} from './governance.js';
 import { collectRetro, finishRetro, readRetroEvidence, retroStatus } from './retro.js';
 import { roleGuide, RETRO_ROLE, defaultDelivery } from './playbooks.js';
 import { getTemplate, listTemplates } from './templates.js';
@@ -341,7 +345,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
   if (rows.length === 0) return { pruned_ids: [], kept_rows: [] };
 
   const taskStatusMap = new Map(
-    db.prepare(`SELECT id, status, updated_at FROM tasks`).all().map((t) => [t.id, t])
+    db.prepare(`SELECT id, status, updated_at, approval_state, assignee_role FROM tasks`).all().map((t) => [t.id, t])
   );
   const epicStatusMap = new Map(
     db.prepare(`SELECT id, status FROM epics`).all().map((e) => [e.id, e])
@@ -375,7 +379,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     if (!obsolete && mDispatch) {
       const tid = mDispatch[1] || mDispatch[2];
       const t = taskStatusMap.get(tid);
-      if (!t || ['IN_PROGRESS', 'IN_REVIEW', 'APPROVED', 'MERGED', 'CANCELLED'].includes(t.status)) {
+      if (!t || held(t) || t.assignee_role !== targetRole || ['IN_PROGRESS', 'IN_REVIEW', 'APPROVED', 'MERGED', 'CANCELLED'].includes(t.status)) {
         obsolete = true;
       }
     }
@@ -579,6 +583,7 @@ function hydrateHumanDecisionRow(row) {
     source: row.source,
     session_id: row.session_id || null,
     source_key: row.source_key || null,
+    requires_choice: isGate(row),
     question: row.question,
     options,
     context: row.context || '',
@@ -691,6 +696,18 @@ export function resolveHumanDecision(
     throw new TeamHubError('NOT_FOUND', `Human decision "${decisionId}" not found.`);
   }
   const nextStatus = status === 'DISMISSED' ? 'DISMISSED' : 'ANSWERED';
+  if (isGate(existing)) {
+    const vote = settleGate(db, existing, nextStatus === 'ANSWERED' ? chosenOption : DECLINE, nowIso);
+    const event = recordEvent(db, {
+      epicId:existing.epic_id, taskId:vote.taskId, actorRole:'human', actorSource:'orca_panel',
+      eventType:vote.approved && vote.taskId ? 'TASK_OWNER_APPROVED' : 'GATE_DECIDED',
+      payload:{ decision_id:decisionId, approved:vote.approved }, nowIso,
+    });
+    enqueuePendingDelivery(db, {
+      targetRole:'pm', triggerEventId:event, dedupKey:'gate:'+decisionId, subject:'业主拍板结果',
+      body:vote.message, nowIso,
+    });
+  }
   db.prepare(
     `UPDATE human_decisions
      SET status = ?, chosen_option = ?, reply_text = ?, resolved_at = ?
@@ -1100,6 +1117,7 @@ function listMemberProfilesFromDb(db, heartbeats = null) {
       description: prof?.description || tplRole?.description || meta?.description || '',
       modelHint: meta?.modelHint || '自由绑定模型',
       enabled: prof ? Boolean(prof.enabled) : true,
+      on_demand: Boolean(prof?.on_demand),
       provisioned: wtExists,
       worktree_missing: Boolean(storedWtPath && !wtExists),
       manual_only: manualOnly,
@@ -1200,7 +1218,7 @@ function hydrateTask(row, depMap, taskById, claimHistoryMap = null, commentsMap 
     claim_history: claimHistory,
     comments,
     is_ready:
-      (row.status === 'PENDING' || row.status === 'CHANGES_REQUESTED') && blockedBy.length === 0,
+      !held(row) && (row.status === 'PENDING' || row.status === 'CHANGES_REQUESTED') && blockedBy.length === 0,
   };
 }
 
@@ -1508,6 +1526,12 @@ export function buildBoardSnapshot(
     tasks,
     my_active_tasks: myActiveTasks,
     retro: retroStatus(db),
+    team_policy: {
+      specialists: SPECIALISTS.map(role => ({role, label:getRoleMeta(role).label})),
+      improvements: improvements(db), checklist: projectChecklist(db),
+      ...(viewerRole === 'retro' ? {finding_codes:FINDINGS} : {}),
+      ...(['lead','pm'].includes(viewerRole) ? {decision_scopes:SCOPES} : {}),
+    },
     role_guide: viewerRole ? roleGuide(viewerRole, { merged: governanceMode === 'merged_pm' }) : null,
     my_member_notes: myMemberNotes,
     members,
@@ -1575,7 +1599,7 @@ export async function getTeamStatus({
     if (!['retro','pm'].includes(identity.role)) {
       throw new TeamHubError('PERMISSION_DENIED', '仅独立复盘和总控可查看批次证据。');
     }
-    return { role_guide: roleGuide(identity.role), retro_batch: readRetroEvidence(entry.db, retroBatchId) };
+    return { role_guide: roleGuide(identity.role), finding_codes:FINDINGS, retro_batch: readRetroEvidence(entry.db, retroBatchId) };
   }
 
   const reclaimed = runImmediateTransaction(entry.db, (db) => {
@@ -1832,6 +1856,7 @@ export async function recordDecision({
   sourceSessionId,
   worktreePath,
   action = 'list',
+  improvementId, verdict,
   epicId = null,
   decisionId,
   title,
@@ -1852,6 +1877,15 @@ export async function recordDecision({
   const nowIso = utcNow(now);
   const entry = await getProjectDbForWorktree(worktreePath, { role: identity.role, env, now: nowIso });
 
+  if (action === 'review_improvement') {
+    assertRole(identity,['pm'],'decision_record(review_improvement)');
+    return runImmediateTransaction(entry.db, db => {
+      const proposal = reviewImprovement(db, improvementId, verdict, reason, nowIso);
+      recordEvent(db,{actorRole:'pm',actorSource:identity.source,eventType:'IMPROVEMENT_REVIEWED',
+        payload:{...proposal,reason:reason.trim().slice(0,500)},nowIso});
+      return {proposal,checklist:projectChecklist(db)};
+    });
+  }
   if (
     !['add', 'list', 'supersede', 'set_member_note', 'list_members', 'ask_human', 'list_human_decisions'].includes(
       action
@@ -2056,7 +2090,7 @@ export async function recordDecision({
  * Tool 4: `task_create` (`pm` only)
  */
 export async function createTask({
-  deliveryKind, originEventId = null,
+  deliveryKind, originEventId = null, decisionScope = 'routine',
   worktreePath,
   epicId,
   title,
@@ -2125,7 +2159,8 @@ export async function createTask({
       );
     }
     const autoDispatch = memberManual ? 0 : allowAutonomous === false ? 0 : 1;
-    const prof = db.prepare(`SELECT requires_screenshot FROM member_profiles WHERE role = ?`).get(normalizedAssignee);
+    const prof = db.prepare(`SELECT enabled,on_demand,requires_screenshot FROM member_profiles WHERE role = ?`).get(normalizedAssignee);
+    if (prof && !prof.enabled) throw new TeamHubError('INVALID_STATE','目标岗位已停用。');
     const roleMeta = getRoleMeta(normalizedAssignee);
     const reqShot =
       typeof requiresScreenshot === 'boolean'
@@ -2160,7 +2195,12 @@ export async function createTask({
       }
     }
 
-    const kind = deliveryKind ?? defaultDelivery(getProjectTemplateId(db), normalizedAssignee);
+    const scope = classifyScope(decisionScope, String(title));
+    const onDemand = SPECIALISTS.includes(normalizedAssignee) && (!prof || Boolean(prof.on_demand));
+    if (onDemand && JSON.parse(db.prepare("SELECT value FROM meta WHERE key='removed_roles'").get()?.value || '[]').includes(normalizedAssignee)) {
+      throw new TeamHubError('INVALID_STATE', '该岗位已被移除或取消勾选，请先在面板恢复或换人。');
+    }
+    const kind = deliveryKind ?? (onDemand ? 'artifact' : defaultDelivery(getProjectTemplateId(db), normalizedAssignee));
     if (!['code','artifact'].includes(kind)) throw new TeamHubError('INVALID_INPUT', '请选择 code 或 artifact。');
     if (originEventId != null) originByEvent(db, originEventId, epicId, null);
     const id = nextSequenceId(db, 'tasks', 'TASK');
@@ -2194,6 +2234,12 @@ export async function createTask({
       nowIso, kind, originEventId
     );
 
+    db.prepare('UPDATE tasks SET decision_scope=?, approval_state=?, on_demand=? WHERE id=?')
+      .run(scope,scope === 'routine' ? 'not_required' : 'pending',Number(onDemand),id);
+    if (scope !== 'routine') {
+      const item = db.prepare('SELECT * FROM tasks WHERE id=?').get(id);
+      createHumanDecision(db, requestGate(item, nowIso));
+    }
     const insertDep = db.prepare(
       `INSERT INTO task_dependencies (task_id, depends_on_task_id, created_at) VALUES (?, ?, ?)`
     );
@@ -2218,6 +2264,7 @@ export async function createTask({
         title,
         assignee_role: normalizedAssignee,
         depends_on: cleanDeps, delivery_kind: kind, origin_event_id: originEventId,
+        decision_scope: scope, on_demand:onDemand,
         auto_dispatch: Boolean(autoDispatch),
         requires_screenshot: Boolean(reqShot),
         rotate_session: Boolean(rotateSession),
@@ -2290,6 +2337,7 @@ export async function claimTask({
           { status: target.status, claimed_by: target.claimed_by }
         );
       }
+      if (held(target)) throw new TeamHubError('APPROVAL_REQUIRED', '业主尚未同意这项工作，禁止执行。');
       if (target.blocked_by.length > 0) {
         throw new TeamHubError(
           'DEPENDENCIES_UNMET',
@@ -2405,6 +2453,7 @@ export async function claimTask({
       active_decisions: decisions,
       vetoes: decisions.filter((d) => d.decision_type === 'VETO'),
       member_notes: memberNotes,
+      project_checklist: projectChecklist(db),
       shared_deps: sharedDeps,
       file_scope_warnings: fileScopeWarnings,
       reclaimed_leases: reclaimed,
@@ -3199,6 +3248,8 @@ export async function arbitrateTask({
         throw new TeamHubError('INVALID_STATE', `Cannot cancel already MERGED task "${taskId}".`);
       }
 
+      db.prepare("UPDATE human_decisions SET status='DISMISSED',resolved_at=? WHERE source_key=? AND status='PENDING'")
+        .run(nowIso,'task-gate:'+taskId);
       db.prepare(
         `UPDATE tasks
          SET status = 'CANCELLED',
@@ -3360,7 +3411,7 @@ export async function arbitrateTask({
  * surfaced as a human desktop notification in interactive mode).
  */
 export async function notifyRole({
-  sourceSessionId, replyToEventId = null, retroBatchId = null,
+  sourceSessionId, replyToEventId = null, retroBatchId = null, findings = undefined,
   worktreePath,
   targetRole,
   message,
@@ -3416,11 +3467,21 @@ export async function notifyRole({
     if (effectiveTarget === 'retro') {
       throw new TeamHubError('PERMISSION_DENIED', '复盘对话仅接收由五单完成事件生成的批次。');
     }
-    if (identity.role === 'retro' || retroBatchId != null) {
+    let proposals = [];
+    if (identity.role === 'retro' || retroBatchId != null || findings !== undefined) {
       if (identity.role !== 'retro' || effectiveTarget !== 'pm' || !retroBatchId || taskId || epicId) {
         throw new TeamHubError('PERMISSION_DENIED', '复盘仅可按批次回报总控。');
       }
-      finishRetro(db, retroBatchId, cleanMsg, nowIso);
+      proposals = finishRetro(db, retroBatchId, cleanMsg, nowIso, findings);
+      for (const item of proposals) {
+        if (item.status !== 'OWNER_REVIEW') continue;
+        createHumanDecision(db, {
+          role:'pm', source:'mcp_explicit', sourceKey:'proposal-gate:'+item.id,
+          question:'连续三批复盘提出同类问题，是否让总控起草方案？' + item.suggestion,
+          context:'仅授权起草，不能直接改配置。依据 ' + item.batch_ids.join('、'),
+          options:[PROPOSE,DECLINE], nowIso,
+        });
+      }
     }
     if (replyToEventId != null && (identity.role !== 'pm' || effectiveTarget !== 'lead')) {
       throw new TeamHubError('PERMISSION_DENIED', '只有总控向总负责人汇报时可以引用交接编号。');
@@ -3440,7 +3501,8 @@ export async function notifyRole({
     }
     let resolvedEpicId = epicId || null;
     if (taskId) {
-      const task = db.prepare(`SELECT id, epic_id FROM tasks WHERE id = ?`).get(taskId);
+      const task = db.prepare(`SELECT id, epic_id, approval_state FROM tasks WHERE id = ?`).get(taskId);
+      if (held(task) && isWorkerRole(effectiveTarget)) throw new TeamHubError('APPROVAL_REQUIRED','该工单尚未获准派发。');
       if (!task) throw new TeamHubError('NOT_FOUND', `Task "${taskId}" not found.`);
       if (epicId && task.epic_id !== epicId) throw new TeamHubError('INVALID_INPUT', '工单与 Epic 不匹配。');
       if (!resolvedEpicId) resolvedEpicId = task.epic_id;
@@ -3485,11 +3547,13 @@ export async function notifyRole({
     // Store the request and its addressed outbox row atomically, including
     // unscoped handoffs and reports on tasks which are already complete.
     const context = [identity.role, resolvedEpicId, taskId, retroBatchId].filter(Boolean).join(' · ');
+    const recommendations = proposals.map(p => '\n' + p.id + ' · ' + p.suggestion +
+      (p.status === 'PM_REVIEW' ? '，由总控审阅后决定是否采纳。' : '，等待业主拍板。')).join('');
     const hint = source ? `\n回报时引用 reply_to_event_id=${eventId}。新拆工单可带 origin_event_id=${eventId}。` : '';
     enqueuePendingDelivery(db, {
       targetRole: effectiveTarget, targetSessionId: recipient, triggerEventId: eventId,
       dedupKey: `notify:${eventId}`, subject: `来自 ${context} 的交接`,
-      body: `${cleanMsg}（发起方 ${context}）${hint}`, urgent, rotateRequested: rotateSession, nowIso,
+      body: `${cleanMsg}（发起方 ${context}）${hint}${recommendations}`, urgent, rotateRequested: rotateSession, nowIso,
     });
     touchHeartbeat(db, identity, { status: 'online', nowIso });
 
@@ -3499,6 +3563,7 @@ export async function notifyRole({
       target_role: effectiveTarget,
       rerouted_from: reroutedFrom,
       target_label: targetLabel,
+      proposals,
       target_provisioned: Boolean(targetMember?.provisioned),
       target_worktree_path: targetMember?.worktree_path || null,
       target_manual_only: targetManual,
@@ -3902,6 +3967,7 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     epic_id: t.epic_id,
     title: clipText(t.title, 180),
     delivery_kind: t.delivery_kind || 'code',
+    decision_scope:t.decision_scope, approval_state:t.approval_state, on_demand:Boolean(t.on_demand),
     status: t.status,
     priority: t.priority,
     version: t.version || 1,
@@ -3941,6 +4007,7 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     top_governance_role: board.top_governance_role || 'lead',
     governance_note: board.governance_note || null,
     retro: board.retro || null,
+    team_policy: board.team_policy,
     templates: board.templates,
     dep_sync_config: board.dep_sync_config,
     counts: board.counts,
@@ -4050,6 +4117,7 @@ export function compactTeamStatusForMcp(
         epic_id: t.epic_id,
         title: clipText(t.title, 140),
         delivery_kind: t.delivery_kind || 'code',
+        decision_scope:t.decision_scope, approval_state:t.approval_state, on_demand:Boolean(t.on_demand),
         ...(t.evidence?.artifact_refs ? { artifact_refs: t.evidence.artifact_refs.slice(0, 6) } : {}),
         status: t.status,
         assignee_role: t.assignee_role,
@@ -4189,6 +4257,7 @@ export function compactTeamStatusForMcp(
     tasks: focusedTasks,
     my_active_tasks: status.my_active_tasks || [],
     retro: status.retro || null,
+    team_policy: status.team_policy,
     role_guide: status.role_guide || null,
     ...(status.my_member_notes ? { my_member_notes: clipText(status.my_member_notes, 400) } : {}),
     members,

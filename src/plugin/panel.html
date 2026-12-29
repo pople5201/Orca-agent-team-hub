@@ -980,7 +980,9 @@
               '<span class="pill danger">' + esc(fmtRelTime(d.created_at)) + '</span>' +
             '</div>' +
             '<div style="line-height:1.45;word-break:break-word">' + esc(d.question) + '</div>' +
+            (d.requires_choice && d.context ? '<div class="muted" style="white-space:pre-wrap">' + esc(d.context) + '</div>' : '') +
             optsHtml +
+            (d.requires_choice ? '<div class="muted">仅本次决定有效，结果会记入项目并通知总控。</div>' :
             '<div class="row" style="flex-wrap:nowrap">' +
               '<input class="hdec-reply-input" id="hdecIn-' + esc(d.id) + '" placeholder="直接输入你的决定，一步发回' + esc(d.role === 'pm' ? '总控' : '总负责人') + '…" style="flex:1;min-width:0" />' +
               '<button class="primary sm hdec-send-btn" data-project-id="' + esc(d.project_id) + '" data-decision-id="' + esc(d.id) + '" data-role-label="' + esc(d.role === 'pm' ? '总控' : '总负责人') + '">发送</button>' +
@@ -988,7 +990,7 @@
             '<div class="row">' +
               '<button class="sm hdec-jump-btn" data-project-id="' + esc(d.project_id) + '" data-role="' + esc(d.role) + '">跳去对话查看全文</button>' +
               '<button class="sm hdec-dismiss-btn" data-project-id="' + esc(d.project_id) + '" data-decision-id="' + esc(d.id) + '">已处理 / 忽略</button>' +
-            '</div>' +
+            '</div>') +
           '</div>';
         }).join('');
 
@@ -1001,7 +1003,7 @@
                 decisionId: btn.dataset.decisionId,
                 chosenOption: btn.dataset.option,
               }, { timeoutMs: 25000 });
-              showNotice('已把你的选择发给对话：' + btn.dataset.option);
+              showNotice('选择已记录 · ' + btn.dataset.option);
               await loadAll({ background: false });
             } catch (err) {
               showNotice('发送失败：' + (err?.message || String(err)), true);
@@ -1711,6 +1713,13 @@
                 (m.notes ? '<span class="pill">有记忆</span>' : '') +
               '</div>' +
               sessionStripHtml +
+              (m.on_demand && m.role !== 'retro' ? '<div class="muted">按需加入 · 完成后保留对话，下次继续用</div>' : '') +
+              (m.role === 'pm' && ui.board.team_policy ? '<details><summary>按需岗位与复盘改进</summary>' +
+                '<div class="muted">派单就绪后按需加入 · ' + ui.board.team_policy.specialists.map(item => esc(item.label)).join('、') + '</div>' +
+                ui.board.team_policy.improvements.map(item =>
+                  '<p><strong>' + esc(({PM_REVIEW:'等总控审核',ACTIVE:'已加入检查单',OWNER_REVIEW:'等你决定',PLAN_ONLY:'仅授权起草'})[item.status]) +
+                  '</strong> · ' + esc(item.suggestion) + '<br><small>' + esc(item.id) + '</small></p>').join('') +
+                '</details>' : '') +
               (multi ? '<div class="muted">原窗口忙时排队，失效时转上一个可用对话。切换窗口无需重绑。</div>' : '') +
               (m.role === 'pm' && retro ? '<div class="session-strip"><strong>独立复盘</strong><span>本轮 ' +
                 esc(retro.progress) + ' / ' + esc(retro.interval) + ' · 待回报 ' + esc(retro.pending_count ?? retro.pending.length) +
@@ -2774,6 +2783,10 @@
               '<div><strong>' + esc(t.title) + '</strong></div>' +
               '<div class="row">' +
                 '<span class="pill">' + esc(t.assignee_role) + '</span>' +
+                (t.on_demand ? '<span class="pill">按需加入</span>' : '') +
+                (t.approval_state === 'pending' ? '<span class="pill danger">等你拍板</span>' :
+                 t.approval_state === 'declined' ? '<span class="pill">未获准</span>' :
+                 t.approval_state === 'approved' ? '<span class="pill">本单已获准</span>' : '') +
                 (t.requires_screenshot ? '<span class="pill">需截图</span>' : '') +
                 (comments.length ? '<span class="pill">留言 ' + comments.length + '</span>' : '') +
                 (t.blocked_by?.length ? '<span class="pill danger">阻塞:' + esc(t.blocked_by.join(',')) + '</span>' : '') +

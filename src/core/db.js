@@ -384,6 +384,18 @@ CREATE TABLE IF NOT EXISTS retro_batches (
   completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS improvements (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL,
+  batch_ids_json TEXT NOT NULL,
+  through_batch INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('PM_REVIEW','OWNER_REVIEW','PLAN_ONLY','ACTIVE','DECLINED','REVOKED')),
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  reason TEXT,
+  UNIQUE(category,through_batch)
+);
+
 CREATE TABLE IF NOT EXISTS pending_deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   target_role TEXT NOT NULL CHECK(length(target_role) BETWEEN 2 AND 32 AND target_role NOT IN ('human','system','all')),
@@ -642,6 +654,20 @@ function initializeDatabase(db, projectMeta, nowIso) {
     ensureColumn('pending_deliveries', 'target_session_id', 'TEXT');
     ensureColumn('tasks', 'delivery_kind', "TEXT NOT NULL DEFAULT 'code' CHECK(delivery_kind IN ('code','artifact'))");
     ensureColumn('tasks', 'origin_event_id', 'INTEGER REFERENCES events(id)');
+    ensureColumn('member_profiles', 'on_demand', 'INTEGER NOT NULL DEFAULT 0 CHECK(on_demand IN (0,1))');
+    ensureColumn('tasks', 'decision_scope', "TEXT NOT NULL DEFAULT 'routine'");
+    ensureColumn('tasks', 'approval_state', "TEXT NOT NULL DEFAULT 'not_required' CHECK(approval_state IN ('not_required','pending','approved','declined'))");
+    ensureColumn('tasks', 'on_demand', "INTEGER NOT NULL DEFAULT 0 CHECK(on_demand IN (0,1))");
+    ensureColumn('retro_batches', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
+    // Keep approval scoped to one assignment even for old claim clients.
+    tx.exec(`CREATE TRIGGER IF NOT EXISTS guard_scoped_work BEFORE UPDATE ON tasks
+      WHEN OLD.decision_scope <> 'routine' AND (
+        NEW.decision_scope <> OLD.decision_scope OR NEW.assignee_role <> OLD.assignee_role OR
+        NEW.title <> OLD.title OR NEW.description <> OLD.description OR NEW.file_scope <> OLD.file_scope OR
+        NEW.acceptance_criteria <> OLD.acceptance_criteria OR
+        (NEW.status NOT IN ('PENDING','CANCELLED') AND NEW.approval_state <> 'approved'))
+      BEGIN SELECT RAISE(ABORT, 'Protected work requires owner approval for this exact scope'); END`);
+    tx.prepare("INSERT INTO meta(key,value,updated_at) VALUES('schema_version','6',?) ON CONFLICT(key) DO UPDATE SET value='6',updated_at=excluded.updated_at WHERE meta.value<>'6'").run(nowIso);
     tx.exec(`CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_deliveries(target_role, status, target_session_id, id)`);
     // No surprise retrospective flood for projects with years of history.
     tx.prepare(`INSERT OR IGNORE INTO meta (key,value,updated_at)
@@ -654,7 +680,6 @@ function initializeDatabase(db, projectMeta, nowIso) {
     `INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
   );
-  upsertMeta.run('schema_version', '5', nowIso);
   if (projectMeta?.projectId) upsertMeta.run('project_id', projectMeta.projectId, nowIso);
   if (projectMeta?.name) upsertMeta.run('project_name', projectMeta.name, nowIso);
   if (projectMeta?.repoRoot) upsertMeta.run('repo_root', projectMeta.repoRoot, nowIso);

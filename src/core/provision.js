@@ -15,6 +15,7 @@ import {
 import { loadDepSyncConfig, syncWorktreeDependencies } from './deps.js';
 import { getRoleMeta, getRoleTier, normalizeRole } from './identity.js';
 import { EFFORT_LEVELS, getTemplate } from './templates.js';
+import { SPECIALISTS } from './governance.js';
 import { webAddress } from './lead-routing.js';
 import { canonicalChatId } from './context-monitor.js';
 import { TeamHubError } from './engine.js';
@@ -766,30 +767,63 @@ export async function addGitMemberToProject({
   });
 }
 
-// A retrospective needs its own identity. Do not add a checkout on upgrade,
-// for a disabled/removed role, or outside a known team worktree directory.
-export async function ensureRetroMember(projectId, { env = process.env } = {}) {
+// Provision only on real, ready work. Never resurrect removed profiles or
+// borrow an unrelated checkout. A single worker drains the project outbox.
+export function ensureRetroMember(projectId, options) {
+  return ensureOnDemandMember(projectId,'retro',options);
+}
+
+function hasAssignment(db, role) {
+  if (role === 'retro') return db.prepare('SELECT id FROM retro_batches WHERE completed_at IS NULL LIMIT 1').get();
+  return db.prepare(`SELECT id FROM tasks t WHERE assignee_role=? AND on_demand=1 AND auto_dispatch=1
+    AND status IN ('PENDING','CHANGES_REQUESTED') AND approval_state IN ('not_required','approved')
+    AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks pre ON pre.id=d.depends_on_task_id
+      WHERE d.task_id=t.id AND pre.status!='MERGED') LIMIT 1`).get(role);
+}
+
+function specialistDestination(project, projectId, role) {
+  const parent = fs.realpathSync(path.dirname(project.worktrees.pm));
+  const siblings = Object.values(project.worktrees).filter(p => p && fs.existsSync(p));
+  for (const sibling of siblings) {
+    if (path.dirname(fs.realpathSync(sibling)) !== parent) return null;
+    if (resolveProjectLocation(sibling).projectId !== projectId) return null;
+  }
+  if (fs.statSync(parent).dev !== fs.statSync(project.repo_root).dev) return null;
+  const dest = path.join(parent, role);
+  if (fs.lstatSync(dest, { throwIfNoEntry: false })) return null;
+  return dest;
+}
+
+export async function ensureOnDemandMember(projectId, role, {env = process.env} = {}) {
+  if (role !== 'retro' && !SPECIALISTS.includes(role)) return false;
   const project = readRegistry(env).projects?.[projectId];
   const root = project?.worktrees?.pm;
   if (!root || !fs.existsSync(root) || resolveProjectLocation(root).projectId !== projectId) return false;
-  const entry = await getProjectDbById(projectId, { env });
+  const entry = await getProjectDbById(projectId,{env});
   const db = entry?.db;
-  if (!db || !db.prepare('SELECT id FROM retro_batches WHERE completed_at IS NULL LIMIT 1').get()) return false;
-  const existing = db.prepare("SELECT * FROM member_profiles WHERE role='retro'").get();
-  if (existing) return Boolean(existing.enabled && existing.worktree_path && fs.existsSync(existing.worktree_path));
+  if (!db || !hasAssignment(db,role)) return false;
+  const existing = db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
   const removed = JSON.parse(db.prepare("SELECT value FROM meta WHERE key='removed_roles'").get()?.value || '[]');
+  if (removed.includes(role)) return false;
+  if (existing) {
+    return Boolean(existing.enabled && !existing.manual_only && existing.worktree_path &&
+      existing.worktree_path === project.worktrees[role] && fs.existsSync(existing.worktree_path) &&
+      resolveProjectLocation(existing.worktree_path).projectId === projectId);
+  }
   const pm = db.prepare("SELECT * FROM member_profiles WHERE role='pm' AND enabled=1").get();
-  if (!pm || removed.includes('retro') || project.worktrees.retro || pm.worktree_path !== root) return false;
-  const parent = fs.realpathSync(path.dirname(root));
-  const siblings = Object.values(project.worktrees).filter(p => p && fs.existsSync(p));
-  if (!siblings.every(p => path.dirname(fs.realpathSync(p)) === parent)) return false;
-  const dest = path.join(parent, 'retro');
-  if (fs.existsSync(dest) || fs.statSync(parent).dev !== fs.statSync(project.repo_root).dev) return false;
-  const { member } = await addGitMemberToProject({
-    projectId, role: 'retro', preferredAgent: pm.preferred_agent, preferredModel: pm.preferred_model,
-    preferredEffort: pm.preferred_effort, preferredSurface: 'chat', actorSource: 'orca_worker', env,
+  if (!pm || pm.manual_only || project.worktrees[role] || pm.worktree_path !== root) return false;
+  const dest = specialistDestination(project, projectId, role);
+  if (!dest) return false;
+  const meta = getRoleMeta(role);
+  const {member} = await addGitMemberToProject({
+    projectId,role,label:meta.label,description:meta.description,requiresScreenshot:meta.requiresScreenshot,
+    preferredAgent:pm.preferred_agent,preferredModel:pm.preferred_model,preferredEffort:pm.preferred_effort,
+    preferredSurface:'chat',actorSource:'orca_worker',env,
   });
-  return member.worktree_path === dest;
+  if (fs.realpathSync(member.worktree_path) !== dest) return false;
+  runImmediateTransaction(db, tx => tx.prepare('UPDATE member_profiles SET on_demand=1 WHERE role=? AND worktree_path=?')
+    .run(role,member.worktree_path));
+  return true;
 }
 
 /**

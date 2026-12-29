@@ -2,9 +2,9 @@
   <img src="docs/assets/hero-banner.png" alt="Team-Hub — Multi-Model AI Dev Team Orchestration Ledger" width="100%" />
 
   <h1>Team-Hub</h1>
-  <p><strong>基于 <a href="https://github.com/stablyai/orca">Orca</a> 构建的多模型 AI 团队编排插件</strong></p>
+  <p><strong>在 Orca 里带一支 AI 团队。你定方向，团队分工，结果回到原对话。</strong></p>
   <p>
-    <code>Orca v2 Plugin</code> · <code>Lead → PM → 多职能 Workers</code> · SQLite WAL 状态机 · Git Worktree 物理隔离 · 原生 Stdio MCP &amp; 全屏 Web 看板
+    固定核心团队 · 专业岗位按需加入 · 重要决定由你拍板
   </p>
 
   <p>
@@ -23,25 +23,37 @@
   </p>
 </div>
 
-> [!IMPORTANT]
-> **运行宿主说明**：**Team-Hub 是一个基于 [Orca](https://github.com/stablyai/orca)（`>= 1.4.276`）开发、运行与实战调试的插件**，并非独立桌面客户端。  
-> 完整编排体验（侧边栏团队控制面板、Worktree 自动层级分组、主会话长期复用、工单流转 2 秒自动唤醒、会话管理与多模型调度）均依赖 Orca 运行环境；脱离 Orca 仅可使用底层的 Stdio MCP 账本与手动 Web 看板（见下方 [能力边界对照](#环境要求与运行模式说明)）。
+## 你只管说想法，团队负责把结果带回来
 
----
+Team-Hub 把 Orca 里的多个 AI 对话组织成一支团队。你可以像带一家公司一样工作。**你定方向，总负责人跟你想清楚，总控负责把事办完。**
 
-## 1.1 候选版
+| 谁 | 一句话说清职责 |
+| --- | --- |
+| 你，团队的老板 | 说出想解决的问题，决定关键取舍，验收最后的成果。 |
+| 总负责人 | 搞清楚你真正想要什么，指出容易漏掉的问题，带着建议来找你。 |
+| 总控 | 把需求拆成有人负责、能单独验收的任务，检查结果并向发起人汇报。 |
+| 专业岗位 | 设计师画原型，开发人员写代码，调研员查证据。需要谁，谁上场。 |
+| 独立复盘 | 每完成五单，找出大家反复犯的错误，告诉总控下一轮怎么少返工。 |
 
-[团队使用指南与技能选型](docs/team-model.md)说明了多窗口回报、五单复盘、非代码成果和工具取舍。Orca 负责对话和模型切换，Team-Hub 在项目账本里记录请求来源、任务、审核证据和待投递消息。下方安装链接中的 v1.0.3 为旧版，未包含这些功能。
+**总负责人和总控为什么分开？** 你说“同行更便宜，我们也降价吧”。总负责人先问“他们卖的是同样的服务吗？首月优惠能代表长期价格吗？”总控安排人找原始报价、算续费成本、核对可比性。最后你拿到一张附来源的报价表和一份建议，是否改价由你决定。
 
-## 💬 为什么开源这个项目？（诚邀拍砖 & 交流）
+### 平时留一支小队，需要时再请专业的人
 
-目前「多 Agent 协同研发团队」整个行业都还处在摸索期，**没有任何一套 100% 完美的银弹方案**。
+新项目可以用「核心团队」模板，先开总负责人、总控和基础执行三个岗位。总控按任务点名专业岗。任务已经获准、依赖就绪且开启自动唤醒时，插件才为缺少的岗位建立独立工作区并尝试打开对话。下次再用同一个岗位，原先的对话和工作成果仍可复用。
 
-**Team-Hub** 不是一个纸上谈兵的 Demo，而是我在真实同时推进多个全栈、运维和内容项目时，被「多窗口文件打架、模型忘记历史架构决策、上下文爆炸、半夜死循环烧 Token、不同厂商模型（Claude / Codex / Antigravity / Gemini）各自为战」逼出来的一套**工程化本地账本 + 编排插件**。
+| 你说的话 | 团队会怎样做 | 你会看到什么 |
+| --- | --- | --- |
+| “改一下这句提示语，其他地方别动。” | 在已有权限内处理这项可撤回的小改动 | 修改结果和验证依据 |
+| “手机上看不清续费价，先给我看两版。” | 调入 UI 设计岗，检查窄屏和异常状态 | 两版原型及取舍，等你决定方向 |
+| “比较同行价格，看看要不要降价。” | 调研、定价和核验分工，区分首购与续费 | 可追溯的报价和建议。正式调价另行拍板 |
 
-把完整代码和插件原样开源，私心非常直接：
-> **希望能让更多正在折腾多 Agent 协作的朋友直接装上去跑起来，用完之后狠狠给我提意见！**
-> 无论是架构设计上的槽点、工作流里的反人类细节、更好的跨模型审查/唤醒策略，还是你自己在多 Agent 团队实战里踩过的坑，都非常欢迎在 [Issues](../../issues) 或 [Discussions](../../discussions) 里直接拍砖交流。
+**在哪个窗口交代的事，就回哪个窗口。** 在 A 发起任务，再切到 B 讨论另一件事，无需反复重新绑定。A 正忙时结果排队，A 关闭时才找同项目最近使用过的负责人。原提问窗口收到的人工拍板回复单独处理。
+
+**每单都验收，每五单再看一次团队。** 一次漏写续费价，总控退回补齐。连续三批都有同类证据，系统提出一条检查建议。总控可以把它加入本项目的检查清单，也可以撤销。涉及权限、模型、架构或全局规则的建议留给你决定。
+
+[团队使用指南](docs/team-model.md) · [试用版工作规则](docs/team-decisions.md) · [提交反馈](https://github.com/pople5201/Orca-agent-team-hub/issues)
+
+> 本文介绍 main 上的 **1.1.0-rc.2 候选版**，需要 Orca、Git 和支持内置 SQLite 的 Node.js。旧版 v1.0.3 的安装链接仍指向原有功能。试用这些新功能请按下方源码安装说明操作。
 
 ---
 
@@ -70,74 +82,46 @@
 
 ---
 
-## 🔥 它解决什么痛点？
-
-| 常见多 Agent 踩坑 | 朴素脚本 / 聊天室方案 | Team-Hub 工程化解法 |
-| :--- | :--- | :--- |
-| **并行改代码互相覆盖** | 多个 Agent 共用同一目录，频繁脏工作区冲突 | 每岗独立 **Git Worktree + 独立分支 + `.agent-role` 身份锚点**，`file_scope` 冲突提示，PM 独占 `integration_branch` 合并权 |
-| **模型越权 / 自己审自己** | 仅靠 Prompt 叮嘱「你是后端别改架构」 | **3 级权威身份链（`.agent-role` > Git 分支 > 环境变量）**在 MCP 代码层强制鉴权；`cross_review` 物理禁止作者自审 |
-| **断线丢状态 / 死循环烧钱** | 聊天上下文断了就全忘，失败无限重试 | **SQLite WAL 原子事务账本 + 租约 TTL 自动回收 + `max_retries` 熔断自动升级 `NEEDS_LEAD`** |
-| **反复重复踩历史坑** | 每次新会话都要重新解释之前否决过的方案 | **`VETO` 否决决策账本 + 每岗持久记忆卡**，每次 `task_claim` 自动注入上下文 |
-| **疯狂新开会话导致混乱** | 每来一条通知就 spawn 一个新窗口 | **总控与执行岗长期复用主会话 + SQLite `pending_deliveries` 合并队列**：目标正在工作时自动攒批，空闲瞬间一次投递 |
-| **安装配置地狱** | 手动改 5 份 JSON、编译原生 C++ sqlite 依赖 | **零 npm 依赖（Node 22 内置 `node:sqlite`）+ 自动生成便携 `~/.team-hub/mcp-entry.mjs` + 自动同步 `SKILL.md`** |
-
----
-
-## 🏛️ 核心架构
-
-### 1. 三层逐级汇报 & Git Worktree 隔离
+## 一张图看懂团队分工
 
 ```mermaid
-flowchart LR
-  User(("人类 / 决策者")) <--> Lead["Tier 1: Lead 总负责人\n(Orca 会话 或 浏览器 Web AI)"]
-  Lead <-->|"立项 / 架构决策 / 死锁裁决"| PM["Tier 2: PM 总控\n(拆单 / 验收 / 独占集成分支合并)"]
-
-  subgraph Hub["Team-Hub 本地核心 (Node 22 + SQLite WAL + Stdio MCP)"]
-    DB[("SQLite WAL 账本\nEpics · Tasks · Decisions · Deliveries")]
-    MCP["Stdio MCP Server\n11 个强鉴权工具"]
-    UI["Orca 侧边栏面板 + 127.0.0.1:3888 看板"]
-    MCP <--> DB
-    UI <--> DB
-  end
-
-  subgraph Workers["Tier 3: 动态职能执行者 (独立 Git Worktree + 任意模型自由混搭)"]
-    W1["ui_design / frontend\n(Claude / Antigravity)"]
-    W2["backend / core_be\n(Codex / Claude)"]
-    W3["ops_release / qa / 自定义\n(任意 Agent CLI)"]
-  end
-
-  PM <-->|"派单 / 跨模型盲审 / 合并"| W1
-  PM <-->|"派单 / 跨模型盲审 / 合并"| W2
-  PM <-->|"派单 / 跨模型盲审 / 合并"| W3
-  Lead -.-> MCP
-  PM -.-> MCP
-  W1 -.-> MCP
-  W2 -.-> MCP
-  W3 -.-> MCP
+flowchart TD
+  You["你 · 说目标，定取舍"] <-->|讨论方案，确认结果| Lead["总负责人 · 把需求说清楚"]
+  Lead <-->|交代需求，按来源回报| PM["总控 · 分工和验收"]
+  PM --> Core["基础执行 · 日常工作"]
+  PM --> Product["按需加入 · 设计与开发"]
+  PM --> Research["按需加入 · 调研与核验"]
+  Core & Product & Research --> Check["总控逐单验收"]
+  Check -->|结果回原对话| Lead
+  Check -->|每五单| Retro["独立复盘 · 找反复出现的问题"]
+  Retro -->|普通改进建议| PM
+  Retro -->|全局规则、权限、模型或架构提案| You
 ```
 
-### 2. 工单状态机与熔断机制
+Orca 管理窗口、模型和工作区。Team-Hub 负责记录需求、分工、证据和收件人。不同执行者使用独立的 Git 工作树，避免同时改写同一份文件。总控可以安排交叉审查，工单原作者不能给自己做独立验收。
+
+### 工单从创建到结案
 
 ```mermaid
 stateDiagram-v2
   [*] --> PENDING: PM task_create (含 depends_on 环路检测)
-  PENDING --> IN_PROGRESS: Worker task_claim (签发 lease_token)
+  PENDING --> IN_PROGRESS: 获准且依赖完成后认领
   IN_PROGRESS --> PENDING: 租约超时自动回收 / 强制解锁
-  IN_PROGRESS --> IN_REVIEW: Worker task_submit (commit + 测试 + 截图证据)
+  IN_PROGRESS --> IN_REVIEW: 提交代码或可核验成果
   IN_REVIEW --> IN_REVIEW: 独立执行者 cross_review (禁止自审)
   IN_REVIEW --> APPROVED: PM pm_gate approve (校验截图门禁)
-  IN_REVIEW --> REJECTED: PM pm_gate reject (未达 max_retries)
-  REJECTED --> IN_PROGRESS: 原/改派执行者重新认领修复
+  IN_REVIEW --> CHANGES_REQUESTED: PM pm_gate reject (未达 max_retries)
+  CHANGES_REQUESTED --> IN_PROGRESS: 原/改派执行者重新认领修复
   IN_REVIEW --> NEEDS_LEAD: 拒绝次数 >= max_retries 自动熔断
   NEEDS_LEAD --> PENDING: Lead task_arbitrate (解封/改派/降级)
   NEEDS_LEAD --> CANCELLED: Lead/PM 废止工单
-  APPROVED --> MERGED: PM task_merge (真实 --no-ff SHA)
+  APPROVED --> MERGED: 登记合并提交或成果核验结论
   MERGED --> [*]: 全部合入后 Epic 自动转为 READY_FOR_LEAD
 ```
 
 ---
 
-## ⚡ 30 秒开箱即用
+## 安装与环境要求
 
 ### 环境要求与运行模式说明
 
@@ -152,7 +136,7 @@ stateDiagram-v2
 | 工单流转 ~2s 自动唤醒下游角色 + 总控与执行岗长期复用主会话 | ✅ | ❌（需手动在各终端切换触发） |
 | 实时探测已安装 Agent / 模型 + 统一会话管理 | ✅ | ❌ |
 
-### 方式一：在 Orca 插件市场 / Git URL 一键安装（最简 · 推荐）
+### 安装旧版 v1.0.3
 
 1. 打开 Orca → **设置 → 插件**（快捷键 `⌘⌥X`）：
    - **社区插件市场直接搜索**：在插件列表中搜索 **`Team-Hub`**（上架页：[orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)），点击 **审核并安装**；
@@ -163,7 +147,7 @@ stateDiagram-v2
 2. 确认权限后启用，插件激活时会自动生成便携 `~/.team-hub/mcp-entry.mjs`、同步 `SKILL.md` 并启动 `http://127.0.0.1:3888` 本地全屏看板。
 3. 在 Orca 左侧栏打开 **Team-Hub**，点击 **`+ 建项目`** 选择任意本地 Git 仓库和模板，即可一键拉起整套多角色 Worktree 团队！
 
-### 方式二：从本地源码安装到 Orca（适合二次开发 / 贡献者）
+### 从源码试用候选版
 
 ```bash
 git clone https://github.com/pople5201/Orca-agent-team-hub.git
@@ -179,7 +163,7 @@ cd Orca-agent-team-hub
 
 > 首次安装本地 `trusted-worker` 插件时，若 Orca 安全门禁输出确认指纹，按提示补执行 `./scripts/install.sh --approve <fingerprint>` 即可。
 
-### 方式三：仅单独使用底层 MCP 账本 + Web 看板（无 Orca，精简模式）
+### 仅使用账本和 Web 看板
 
 如果你暂时没有安装 Orca，也可以仅用底层的 SQLite WAL 账本、Stdio MCP（接入 Claude Code / Codex / Cursor）与手动启动的 Web 看板（**注意：不包含侧边栏插件、自动唤醒与会话编排能力**）：
 
@@ -218,10 +202,11 @@ cd Orca-agent-team-hub
 
 在支持原对话切换的 Orca 版本中，`team_status` 的精简成员列表按主会话返回当前的 `agent`、`model` 和 `effort`。完整状态和 `decision_record(action="list_members")` 用 `session_runtime` 表示当前配置，`preferred_*` 保留新建对话的预设。尚未生效的选择单独显示为 `staged_target`。如果无法读取 Orca 本地会话记录，Team-Hub 回退到绑定时的记录或预设。手动新开了另一条对话时，仍需主动选择「设为当前主会话」。
 
-### 6 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
+### 7 套开箱模板（角色 & 模型完全解耦，支持随时自定义增删）
 
 | 模板 ID | 适用场景 | 预置职能角色 |
 | :--- | :--- | :--- |
+| `core_team` | 核心团队（3 岗起步，专业岗按需加入） | 总负责人、总控、基础执行 |
 | `web_site`（默认） | 完整网站 / 全栈 SaaS（9 岗） | `lead`, `pm`, `ui_design`, `frontend`, `backend`, `seo_opt`, `docs_prep`, `ops_release`, `general_dev` |
 | `lite_tool` | **轻量小工具 / 自动对账 / 脚本 / CLI / Bot（3 岗精简 · 总控兼负责人）** | `pm`（兼负责人）, `builder`, `qa_review` |
 | `software_dev` | 客户端 / 中大型软件 / App（7 岗） | `lead`, `pm`, `core_be`, `client_fe`, `ui_design`, `qa_audit`, `ops_release` |
@@ -231,7 +216,7 @@ cd Orca-agent-team-hub
 
 独立复盘岗 `retro` 在首批五单完成后按需建立并复用，不计入模板初始岗位数。
 
-### 11 个 Stdio MCP 工具（强鉴权 + 零 stdout 污染）
+### 11 个 MCP 工具
 
 | 工具名 | 权限层级 | 核心职责 |
 | :--- | :--- | :--- |

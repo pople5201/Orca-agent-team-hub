@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "team-hub",
   "name": "Team-Hub",
-  "version": "1.1.0-rc.1",
-  "description": "Multi-model 3-tier AI dev team orchestration ledger (Lead -> PM -> Workers) with SQLite WAL state machine, isolated Git Worktrees, Stdio MCP, sidebar panel, and a local Web Board.",
+  "version": "1.1.0-rc.2",
+  "description": "Organize Orca chats into an AI team. Start with a small core, bring in specialists as work is assigned, and send results back to the conversation that asked.",
   "author": {
     "name": "pople5201",
     "url": "https://github.com/pople5201"

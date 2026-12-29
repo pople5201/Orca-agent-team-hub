@@ -2,9 +2,9 @@
   <img src="docs/assets/hero-banner.png" alt="Team-Hub — Multi-Model AI Dev Team Orchestration Ledger" width="100%" />
 
   <h1>Team-Hub</h1>
-  <p><strong>An <a href="https://github.com/stablyai/orca">Orca</a> Plugin for Orchestrating Local-First, Multi-Model 3-Tier AI Dev Teams</strong></p>
+  <p><strong>Run a team of AI agents from the Orca conversation you already use.</strong></p>
   <p>
-    <code>Orca v2 Plugin</code> · <code>Lead → PM → Functional Workers</code> · SQLite WAL State Machine · Git Worktree Isolation · Native Stdio MCP &amp; Web Board
+    Core team · On-demand specialists · Owner approval for consequential decisions
   </p>
 
   <p>
@@ -23,25 +23,29 @@
   </p>
 </div>
 
-> [!IMPORTANT]
-> **Host Requirement**: **Team-Hub is an [Orca](https://github.com/stablyai/orca) (`>= 1.4.276`) v2 plugin** built, run, and battle-tested on the Orca desktop host — not a standalone desktop app.  
-> Full orchestration features (sidebar control panel, automatic worktree hierarchy grouping, primary-session reuse, ~2s handoff auto-wake, and session management) require Orca. Without Orca, you can only run the underlying Stdio MCP ledger and standalone Web Board manually (see [Mode Comparison](#prerequisites--modes)).
+## Bring an idea to one conversation. Get the team's answer there.
 
----
+Team-Hub organizes Orca conversations into a small team. **You set the direction. The Lead clarifies what matters. The PM gets it done.**
 
-## Version 1.1 release candidate
+| Who | What they do |
+| --- | --- |
+| You | Describe the outcome, make consequential decisions and check the final result. |
+| Lead | Ask the questions that could change the plan and recommend a course of action. |
+| PM | Assign work, check evidence, request corrections and report back to the conversation that asked. |
+| Specialists | Produce the prototype, implement the change, collect sources or verify the numbers. |
+| Independent reviewer | Look at every five completed tickets together and flag recurring causes of rework. |
 
-The [team guide](docs/team-model.md) covers per-request Lead replies, independent reviews every five completed tasks, and evidence-based delivery for research, content and pricing. Native chats and a pinned web conversation can coexist. PM and workers continue to reuse their dedicated chats. The v1.0.3 installation example below points to an older release.
+**Why separate the Lead and the PM?** Suppose you ask whether to match a competitor's lower price. The Lead asks whether the plans have the same benefits and whether the discount expires after a month. The PM assigns research, normalization and verification. You get a comparable price table with sources and a recommendation. Changing live prices requires a separate decision.
 
-## 💬 Why Open-Source This? (Feedback & Critiques Welcome!)
+**Start small.** The core team template starts with a Lead, a PM and a generalist. When the PM assigns a ready ticket to an eligible specialist, Team-Hub can create the missing workspace and open a chat. Future tasks reuse it. Existing teams keep their roles.
 
-Multi-agent software engineering is still in its early exploration era — **there is no single 100% proven playbook yet**.
+**Switch conversations freely.** Start work in A, then discuss another idea in B. Replies wait for A if it is busy. If A disappears, the most recently used available Lead conversation in that project can receive the result.
 
-**Team-Hub** grew out of real day-to-day multi-project engineering across Claude Code, Codex, Antigravity, and Gemini: fighting dirty working-tree collisions, agents ignoring previous architecture vetoes, runaway retry loops, and chaotic tab proliferation.
+**Check every ticket. Improve the process every five.** Three consecutive retrospective batches with evidence of the same problem generate a proposal. The PM can adopt or revoke local checklist items. Changes to permissions, models, architecture or global rules require the owner to decide.
 
-We are open-sourcing the complete plugin and orchestration ledger with one candid goal:
-> **Make it effortless for more builders to try out, stress-test, and challenge our assumptions.**
-> If you spot flaws in the 3-tier topology, have better cross-review / context-rotation patterns, or want to share war stories from your own multi-agent workflows, please jump into [Issues](../../issues) or [Discussions](../../discussions)!
+[Workflow and examples in Chinese](docs/team-decisions.md) · [Feedback](https://github.com/pople5201/Orca-agent-team-hub/issues)
+
+> These features are in the **1.1.0-rc.2 source candidate**. The v1.0.3 link below installs an older release. For the candidate, use the local source instructions.
 
 ---
 
@@ -117,7 +121,7 @@ flowchart LR
 
 ---
 
-## ⚡ 30-Second Plug-and-Play Quick Start
+## Installation
 
 ### Prerequisites & Modes
 
@@ -132,7 +136,7 @@ flowchart LR
 | ~2s handoff auto-wake, per-request Lead replies and PM/worker chat reuse | ✅ | ❌ (manual handoffs) |
 | Live Agent/model discovery + unified session manager | ✅ | ❌ |
 
-### Option A: Install from Orca Plugins Marketplace or Git URL (Recommended)
+### Option A · Install the older v1.0.3 release
 
 1. Open **Orca → Settings → Plugins** (`⌘⌥X`):
    - **Community Marketplace**: Search **`Team-Hub`** ([orca.dev/plugins/pople5201/orca-agent-team-hub](https://orca.dev/plugins/pople5201/orca-agent-team-hub)) and click **Review & Install**;

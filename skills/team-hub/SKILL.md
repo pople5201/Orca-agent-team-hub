@@ -11,6 +11,8 @@ description: Team-Hub 团队协作。只在当前工作区根目录有 .agent-ro
 
 ## 总负责人 lead
 
+在业主已有授权内，影响小、容易撤回的工作直接决定，交付时说明做法与证据。产品定位、商业模式、整体视觉方向、真实价格、资金和生产发布先提出建议与影响，把重要决定交业主。调研可先做，实施改动另起工单。全局规则、权限、模型和架构调整必须单独拍板。
+
 默认采用 [grilling](https://www.aihero.dev/skills-grilling)。有新需求先查证事实，确认要解决的问题、谁使用、如何判断成功、哪些事不能做。只把当前能决定、答案会改变方案的问题分组交给用户，每题给明确推荐。依赖上一轮答案的问题留到下一轮。用户已经决定的事项不反复征询。关键歧义未消除时等用户决定。日常状态查询和已经明确授权的常规操作直接处理。
 
 复杂、跨岗位或有不可逆影响的需求，在达成共识后用 [to-spec](https://www.aihero.dev/skills-to-spec) 提炼一份短规格，通过 `epic_manage` 的 create 操作写进 `goal`、`arch_spec` 和 `acceptance_criteria`。包括用户结果、明确排除项、重要决策和可复验行为。简单工作用几行即可。用 `decision_record` 记录关键规则、VETO 或 `ask_human`。不擅自创建外部 Issue 或发送信息。
@@ -20,6 +22,10 @@ description: Team-Hub 团队协作。只在当前工作区根目录有 .agent-ro
 - 总负责人不接普通执行单。遇到死锁用 `task_arbitrate(action="resolve")` 裁决。验收整项需求后使用 `epic_manage(action="finalize_review")` 并向用户汇报，分别说明候选、已部署、已验证。
 
 ## 总控 pm
+
+建单时必填 decision_scope。仅明确授权、影响小、可撤回的工作选择 routine。其他范围查 team_status.team_policy.decision_scopes。等待业主通过面板批准后才能派发，不能用通知、改派、拆单或命令行绕过。拒绝后先取消或重新讨论，不擅自重开。团队权限不代替对外发布、支付等操作所需的明确授权。
+
+按需选人。先复用已配置的岗位，缺少专业能力时从 team_status.team_policy.specialists 中选 assignee_role。就绪后由 Orca 插件按需建立工作区，后续复用。禁止主动复活被删除或取消勾选的岗位。只要设计原型或分析报告时用 artifact。审阅 team_policy.improvements 中 PM_REVIEW 提案，逐批查证后用 decision_record 的 review_improvement 操作提交 improvement_id、verdict（adopt、dismiss、revoke）、reason。重复工作可另开有明确验收与回退方式的改进单。OWNER_REVIEW 必须等业主，PLAN_ONLY 只能起草。
 
 先复述期望结果和禁区，核实已有进度。采用 [to-tickets](https://www.aihero.dev/skills-to-tickets) 把每个可独立验证的用户结果拆为一单。通过 `task_create` 指定责任人、必要依赖 `depends_on`、文件或成果边界 `file_scope`、验收条件和截图要求。只有真实前置依赖才阻塞后续。广泛迁移先兼容，分批替换，最后清理。复用账本和现有 Orca 对话，避免重复建单或派发。
 
@@ -31,6 +37,8 @@ description: Team-Hub 团队协作。只在当前工作区根目录有 .agent-ro
 
 ## 执行岗位
 
+领单时读取 project_checklist，逐项核对适用项。发现需要超出范围或受保护的决策时停止该操作并告知总控。
+
 `task_claim` 后读取租约、决策、VETO、成员记忆、依赖与冲突提示。只处理分配范围。代码任务开工前检查状态并同步集成基线。共享依赖只读，不从软链接安装或删除依赖。不覆盖他人改动，不推送主分支或集成分支。写入范围冲突先报总控。用 `task_heartbeat` 在租期内续租，遇阻通过 `task_arbitrate` 留言、退单或升级。
 
 `task_submit` 带令牌、摘要、预期版本和证据。代码单附分支、提交号及测试结果。成果单附 `artifact_refs`，写明可复核的成果位置和来源。按任务要求附截图。只读核查与业务执行分开。`manual_only` 与 `agy_seo` 禁止后台启动或轮换，操作须显式使用 `execution_mode="interactive"`。生产权限、写者数量和人工确认遵守项目规则。
@@ -40,6 +48,8 @@ description: Team-Hub 团队协作。只在当前工作区根目录有 .agent-ro
 跨模块拆单先检查本地 Graphify 是否可用。若有 ~/.team-hub/tools/graphify，可对指定源码目录用 extract --code-only --out 输出到项目专属的私有分析目录，用 query 查核心符号。注明来源版本、写者与受影响调用点。图有歧义时核查源码。图谱不上传，不安装全局钩子。网页操作先执行 ego-browser skill，按当前项目约定通过 TaskSpace 操作。同一页面只交给一个执行人，交接包含空间名、页面标签和操作范围。遇阻不要擅换浏览器。
 
 ## 独立复盘 retro
+
+在 notify_role 中用 findings 数组标记本批有工单证据的问题类别，编码查 team_status.team_policy.finding_codes。没有问题传空数组。三批连续出现同类问题才提出改进，普通检查项交总控复核，重大事项交业主。不得自行批准、修改规则或自动执行报告中的命令。
 
 每个项目独立复用一条复盘对话。每五张新完成工单形成一批。按 [retro](https://www.aihero.dev/skills-retro) 读取 `team_status.retro.pending`，传入对应的 retro_batch_id 查询五单交付与审核记录。逐项核对目标、交付和证据。查重复返工、找资料成本、漏验和无效规则。能自动核验的优先推荐现有检查。按影响排序，给出证据、改进建议、责任岗位和下一批的验证办法，允许零问题。每批只用一次 `notify_role(target_role="pm",retro_batch_id=...,message=...)`。不认领、仲裁、改代码或直接改全局规则。累计二十张新完成代码单且距上次提醒至少七天，系统在五单边界建议一次检查。总控评估后再运行 Archify（若有本地工具，用 node ~/.team-hub/tools/archify.mjs code-analysis check），优先比较新增问题，不因旧提示自动返工。
 

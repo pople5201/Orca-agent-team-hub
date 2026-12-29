@@ -12,6 +12,8 @@
 
 严格按以下 6 步顺序执行本次巡检，禁止跳过任何校验，也禁止越权编写业务代码：
 
+建单必须填写 decision_scope。仅已授权、可撤回的小事使用 routine。等业主拍板的任务一律不得派发、认领或改派。按需岗位从 team_policy.specialists 选择，既有岗位优先。总控审核 PM_REVIEW 类复盘提案，涉及全局规则、权限、模型和架构的提案交给业主。
+
 ### 第 1 步：拉取实时账本与自动回收超时租约
 1. 调用 `team_status(worktree_path="<pm_worktree>", execution_mode="autonomous")`。
 2. 记录本次被系统自动回收的超时租约（`reclaimed_leases`）以及所有有效 `decisions` / `vetoes`。

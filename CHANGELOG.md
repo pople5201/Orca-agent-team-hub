@@ -4,6 +4,14 @@ All notable changes to **Team-Hub** are documented in this file.
 
 ## [Unreleased]
 
+### 1.1.0-rc.2
+
+- Start with a Lead, PM and generalist. Assign a ready ticket to add a supported specialist and reuse their workspace on later requests.
+- Require an explicit decision scope on new MCP tickets. Hold consequential work for an owner choice in Orca. Approval is tied to the task and its assignment.
+- Turn repeated findings across three adjacent five-ticket reviews into proposals. PMs can adopt or revoke project checklist items. Only the owner can request a plan for changes to global rules, access, models or architecture.
+- Upgrade the local ledger to schema 6 and MCP to 1.5.0. Existing tasks keep their prior state.
+
+
 ### Team model 1.1.0-rc.1
 
 - Store Lead request origins and address the outbox per conversation. Validate worktrees, retain ambiguous deliveries and keep human decisions attached to the original chat.
