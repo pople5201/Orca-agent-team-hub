@@ -315,7 +315,7 @@ async function listOrcaWorkspaces(orca, { complete = false } = {}) {
   if (!orca.host.has('workspace.list')) return [];
   try {
     const res = await orca.host.call('workspace.list', {});
-    if (complete && (!completeLocalInventory(res) || !Array.isArray(res?.workspaces))) return [];
+    if (complete && (!Array.isArray(res?.workspaces) || !completeLocalInventory(res, res.workspaces))) return [];
     return res?.workspaces || [];
   } catch (err) {
     if (!complete) orca.log(`workspace.list failed: ${err.message}`);
@@ -924,7 +924,8 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
     const matches = workspaces.filter(w => canonPath(w.path) === dir);
     const [workspace] = matches;
     if (matches.length !== 1 || !workspace.id || (saved && workspace.id !== saved) ||
-        workspaces.filter(w => w.id === workspace.id).length !== 1 || workspace.kind === 'folder' ||
+        workspaces.filter(w => w.id === workspace.id).length !== 1 ||
+        (workspace.kind != null && !['worktree','git'].includes(workspace.kind)) ||
         (workspace.hostId && workspace.hostId !== 'local')) return null;
     const workspaceId = workspace.id;
     const identity = workspaceId.startsWith('identity:');
@@ -942,7 +943,7 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
     const { worktrees: inventory, source } = await inspectOrcaProjectWorktrees({
       repoPath: root, listProjects, expectedProjectId: workspace.projectId ?? null,
     });
-    if (source && workspace.hostId !== 'local') return null;
+    if (source && (workspace.hostId !== 'local' || workspace.projectId !== source.hostProjectId)) return null;
     const matchesId = w => identity ? 'identity:' + w.identity?.key === workspaceId : w.id === workspaceId;
     const rows = inventory.filter(w => matchesId(w) || canonPath(w.path) === dir);
     const [tree] = rows;
@@ -950,7 +951,7 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
         inventory.filter(w => w.id === tree.id).length !== 1 || canonPath(tree.path) !== dir ||
         tree.isArchived || tree.isMainWorktree ||
         [tree.hostId, tree.identity?.hostId, tree.identity?.executionHostId].some(id => id && id !== 'local') ||
-        (tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return null;
+        (!source && tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return null;
     return { workspaceId, worktreeId: tree.id, source,
       evidence: JSON.stringify([workspace.projectId, workspace.hostId, workspace.kind, tree.repoId,
         tree.identity?.key, tree.path, source]) };
@@ -989,7 +990,7 @@ async function inspectWorkspaceLiveSessions(orca, workspaceId, boundSessionId = 
     const chatSession = sorted.find((a) => a.orcaSessionId);
     return {
       queriedAt,
-      failed: !completeLocalInventory(res) || !Array.isArray(res?.agents),
+      failed: !Array.isArray(res?.agents) || !completeLocalInventory(res, agents),
       busy,
       primaryBusy,
       sessionId: primaryAgent?.orcaSessionId || chatSession?.orcaSessionId || null,
@@ -1071,9 +1072,12 @@ export async function deliverCoalescedBundleForRole(
   if (!member.enabled) return { woken: false, via: 'disabled', role };
   const address = requested || (role === 'pm' && member.merged_governance && member.chat_channel === 'orca'
     ? member.orca_chat_session_id : null);
-  const checkOwner = Boolean(reportRows.length && !isManual && (address || member.chat_channel === 'orca'));
-  if (checkOwner && ((!address && !member.orca_chat_session_id) ||
-      (bundle.target_session_id && bundle.target_session_id !== address))) {
+  // No address and no binding is a human recovery case, not a rebind.
+  // Keep allowBind disabled for reports. Only the existing human prompt
+  // below may handle a genuinely unbound governance role.
+  const unbound = !bundle.target_session_id && !address && !member.orca_chat_session_id;
+  const checkOwner = Boolean(reportRows.length && !isManual && !unbound && (address || member.chat_channel === 'orca'));
+  if (checkOwner && bundle.target_session_id && bundle.target_session_id !== address) {
     return { woken: false, via: 'queued_after_rebind', role };
   }
   const pick = (chats) => selectLead({ member, requested, recent: recentLeads(db), chats, skip, checkOwner });
@@ -1316,10 +1320,13 @@ export async function deliverCoalescedBundleForRole(
   if (isGovernanceRole(role)) {
     if (!boundSessionId) {
       runImmediateTransaction(db, (tx) => {
-        recordDeliveryAttemptError(tx, bundle.ids, {
-          errorMessage: 'governance_session_unbound:请手动打开对话并点击「绑定主会话」',
-          nowIso,
-        });
+        // Nothing was sent. Preserve the attempt count and never overwrite
+        // an uncertain receipt or rewrite the same hint on every poll.
+        const hint = 'governance_session_unbound:请手动打开对话并点击「绑定主会话」';
+        const mark = tx.prepare(`UPDATE pending_deliveries SET last_error=?,updated_at=?
+          WHERE id=? AND target_role=? AND status='QUEUED'
+            AND last_error IS NOT 'receipt_unknown' AND last_error IS NOT ?`);
+        for (const id of bundle.ids) mark.run(hint,nowIso,id,role,hint);
       });
       await notifyHumanOnce(orca, `gov-unbound:${projectId}:${role}`, {
         title: `Team-Hub · ${projectName || projectId}（需绑定主会话）`,

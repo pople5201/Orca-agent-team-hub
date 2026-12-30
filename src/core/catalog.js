@@ -422,8 +422,12 @@ function inventoryError() {
 }
 
 // Remote hosts can be offline without invalidating complete local rows.
-export function completeLocalInventory(result) {
+export function completeLocalInventory(result, rows) {
   if (!result || result.truncated || result.ok === false || result.error) return false;
+  if (rows && result.totalCount != null && result.totalCount !== rows.length) return false;
+  const coverage = result.hostScope;
+  if (coverage != null && (!Array.isArray(coverage.hostIds) || !coverage.hostIds.includes('local') ||
+      !Array.isArray(coverage.omittedHostIds) || coverage.omittedHostIds.includes('local'))) return false;
   const local = entry => (entry?.hostId ?? entry?.id ?? entry) === 'local';
   for (const scope of [result, result.scope]) {
     if (!scope) continue;
@@ -438,7 +442,7 @@ export function completeLocalInventory(result) {
 
 async function readWorktrees(repoPath, env) {
   const result = await runOrcaWorktreeCommand(['list', '--repo', `path:${repoPath}`, '--limit', '10000'], env);
-  if (!Array.isArray(result?.worktrees) || !completeLocalInventory(result)) throw inventoryError();
+  if (!Array.isArray(result?.worktrees) || !completeLocalInventory(result, result.worktrees)) throw inventoryError();
   return result.worktrees;
 }
 
@@ -458,41 +462,82 @@ export function registrationCurrent(source) {
   catch { return false; }
 }
 
-async function registeredGitRoot(root, env, listProjects) {
-  // Use the worker's typed inventory when available. Layout can run outside
-  // the worker, where the local CLI supplies the same list. Never retry a
-  // failed or truncated inventory through a different channel.
-  const result = listProjects ? await listProjects() : await runOrcaWorktreeCommand(['list'], env, 'project');
-  const projects = result?.projects;
-  if (!Array.isArray(projects) || !completeLocalInventory(result)) throw inventoryError();
-  const matches = projects.filter(p => {
-    if (p?.kind !== 'git' || p.hostId !== 'local' || !path.isAbsolute(p.path || '')) return false;
-    try { return fs.realpathSync(p.path) === root; } catch { return false; }
-  });
-  const [entry] = matches;
-  if (matches.length !== 1 || !entry.id || entry.path === root ||
-      projects.filter(p => p?.id === entry.id).length !== 1) throw inventoryError();
-  return { id: entry.id, path: entry.path, root, stamp: registrationStamp(entry.path, root) };
+// The CLI project is durable metadata, not a filesystem registration.
+// A local setup links exactly one path and repo to that project. The host
+// also exposes a path-based project view whose ID is used by workspace.list.
+async function registeredGitRoot(root, env, listProjects, expectedProjectId) {
+  const registrations = await runOrcaWorktreeCommand(['setups','--host','local'], env, 'project');
+  const setups = registrations?.setups;
+  if (!Array.isArray(setups) || !completeLocalInventory(registrations, setups)) throw inventoryError();
+  const local = setups.filter(s => s?.hostId === 'local');
+  const pointsHere = s => {
+    if (typeof s.path !== 'string' || !path.isAbsolute(s.path)) return false;
+    try { return fs.realpathSync(s.path) === root; } catch { return false; }
+  };
+  const matches = local.filter(pointsHere);
+  const [setup] = matches;
+  if (matches.length !== 1 ||
+      ![setup.id,setup.repoId,setup.projectId].every(id => typeof id === 'string' && id.trim() === id && id) ||
+      (setup.kind != null && setup.kind !== 'git') ||
+      (setup.setupState != null && setup.setupState !== 'ready') ||
+      local.some(s => s !== setup && (s.id === setup.id || s.repoId === setup.repoId ||
+        s.projectId === setup.projectId))) throw inventoryError();
+  const stamp = registrationStamp(setup.path, root);
+  const {repoId, projectId} = setup;
+
+  const inventory = await runOrcaWorktreeCommand(['list'], env, 'project');
+  const projects = inventory?.projects;
+  if (!Array.isArray(projects) || !completeLocalInventory(inventory, projects)) throw inventoryError();
+  const owners = projects.filter(p => p?.id === projectId ||
+    (Array.isArray(p?.sourceRepoIds) && p.sourceRepoIds.includes(repoId)));
+  const [project] = owners;
+  if (owners.length !== 1 || project.id !== projectId || project.kind !== 'git' ||
+      !Array.isArray(project.sourceRepoIds) || project.sourceRepoIds.filter(id => id === repoId).length !== 1) throw inventoryError();
+
+  // A selector may name the setup's repository or its durable project. Pin
+  // the namespace to the host's unique entry, never to an unrelated ID.
+  let hostProjectId = expectedProjectId;
+  if (listProjects) {
+    const host = await listProjects();
+    if (!Array.isArray(host?.projects) || !completeLocalInventory(host, host.projects)) throw inventoryError();
+    const entries = host.projects.filter(p => p?.hostId === 'local' && pointsHere(p));
+    const [entry] = entries;
+    if (entries.length !== 1 || entry.kind !== 'git' ||
+        (entry.path !== setup.path && entry.path !== root) ||
+        host.projects.filter(p => p?.id === entry.id).length !== 1 ||
+        (expectedProjectId !== undefined && expectedProjectId !== entry.id)) throw inventoryError();
+    hostProjectId = entry.id;
+  }
+  if (hostProjectId !== undefined && hostProjectId !== repoId && hostProjectId !== projectId) throw inventoryError();
+  return {setupId:setup.id, projectId, repoId, hostProjectId, path:setup.path, root, stamp};
 }
 
-// Both layout and delivery consume this read-only inventory. A missing
-// physical selector is the only error that permits resolving a registration.
 export async function inspectOrcaProjectWorktrees({ repoPath, env = process.env, listProjects, expectedProjectId }) {
+  let worktrees;
   try {
-    return { worktrees: await readWorktrees(repoPath, env), source: null };
+    worktrees = await readWorktrees(repoPath, env);
+    // Retain the direct legacy contract. Partial modern records must go
+    // through the same checks as a fully populated registration.
+    if (!worktrees.some(w => Object.hasOwn(w,'projectHostSetupId') || Object.hasOwn(w,'projectId'))) {
+      return { worktrees, source:null };
+    }
   } catch (err) {
     if (err.orcaCode !== 'repo_not_found') throw err;
   }
-  const source = await registeredGitRoot(fs.realpathSync(repoPath), env, listProjects);
-  if (expectedProjectId !== undefined && source.id !== expectedProjectId) throw inventoryError();
-  const worktrees = await readWorktrees(source.path, env);
+  const root = fs.realpathSync(repoPath);
+  const source = await registeredGitRoot(root, env, listProjects, expectedProjectId);
+  if (repoPath !== root && repoPath !== source.path) throw inventoryError();
+  if (!worktrees) {
+    if (source.path === repoPath) throw inventoryError();
+    worktrees = await readWorktrees(source.path, env);
+  }
   const common = path.join(source.root, '.git');
   const ids = new Set(), paths = new Set(), keys = new Set();
   let main = 0;
   for (const w of worktrees) {
-    if (!w?.id || !path.isAbsolute(w.path || '') || w.repoId !== source.id ||
-        !w.id.startsWith(source.id + '::') || (w.isMainWorktree && w.isArchived) ||
-        (w.projectId && w.projectId !== source.id) || w.hostId !== 'local' ||
+    if (!w?.id || !path.isAbsolute(w.path || '') || w.repoId !== source.repoId ||
+        !w.id.startsWith(source.repoId + '::') || (w.isMainWorktree && w.isArchived) ||
+        w.projectId !== source.projectId || w.projectHostSetupId !== source.setupId || w.hostId !== 'local' ||
         [w.identity?.hostId, w.identity?.executionHostId].some(host => host && host !== 'local') ||
         (w.identity?.key && !w.identity.key.startsWith('wt2:local:')) ||
         ids.has(w.id) || (w.identity?.key && keys.has(w.identity.key))) throw inventoryError();
@@ -501,7 +546,7 @@ export async function inspectOrcaProjectWorktrees({ repoPath, env = process.env,
     if (w.isArchived && !w.isMainWorktree) continue;
     const dir = fs.realpathSync(w.path);
     const location = resolveProjectLocation(dir);
-    const recordedPath = w.id.slice(source.id.length + 2);
+    const recordedPath = w.id.slice(source.repoId.length + 2);
     if (paths.has(dir) || !path.isAbsolute(recordedPath) || fs.realpathSync(recordedPath) !== dir ||
         location.worktreeRoot !== dir || location.gitCommonDir !== common ||
         location.repoRoot !== source.root || Boolean(w.isMainWorktree) !== (dir === source.root)) throw inventoryError();
@@ -569,7 +614,7 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery 
     const agents = parsed?.result?.agents;
     // The panel wants one row per chat. Delivery must see conflicting panes
     // and distinguish a failed read from a successful empty inventory.
-    if (forDelivery) return parsed?.ok !== false && completeLocalInventory(parsed?.result) && Array.isArray(agents) ? agents : null;
+    if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) && completeLocalInventory(parsed.result, agents) ? agents : null;
     return normalizeLiveChats(agents);
   } catch {
     return forDelivery ? null : [];

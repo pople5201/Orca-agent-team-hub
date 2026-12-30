@@ -19,7 +19,7 @@ const done = { state: 'done' };
 
 // Every assertion below uses the real event watcher, drain, CLI subprocess and
 // outbox. The mock records actual list and send calls, never marks a row itself.
-async function fixture(t, mode, dual = false, preset = true, backup = false) {
+async function fixture(t, mode, dual = false, preset = true, backup = false, unbound = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'reports-'));
   const repo = path.join(root, 'repo');
   const cli = path.join(root, 'mock.cjs');
@@ -57,7 +57,13 @@ async function fixture(t, mode, dual = false, preset = true, backup = false) {
   const alias = path.join(root, 'entry');
   const projectRow = {id:'repo', path:alias, kind:'git', hostId:'local'};
   const main = {id:'repo::'+alias, path:alias, hostId:'local', repoId:'repo', isMainWorktree:true};
-  const register = (projects = [projectRow], extra = {}) => write('projects', {projects, ...extra});
+  // The CLI project record is durable metadata. Only a host setup has
+  // a local registration path. The worker's project.list is a third view.
+  const durable = {id:'project',kind:'git',sourceRepoIds:['repo']};
+  const setup = {id:'setup',repoId:'repo',projectId:durable.id,kind:'git',hostId:'local',path:alias,setupState:'ready'};
+  const register = (entries = [projectRow], extra = {}) => write('setups', {
+    setups:entries.map(p=>({...setup,repoId:p.id,hostId:p.hostId,path:p.path,kind:p.kind})),...extra,
+  });
   function link(target = 'repo') {
     fs.rmSync(alias,{force:true});
     fs.symlinkSync(target,alias,'dir');
@@ -65,7 +71,11 @@ async function fixture(t, mode, dual = false, preset = true, backup = false) {
   function aliasOnly() {
     link();
     register();
-    trees([main,row]);
+    write('projects',{projects:[durable]});
+    Object.assign(main,{projectId:durable.id,projectHostSetupId:setup.id,identity:{key:'wt2:local:main',executionHostId:'local'}});
+    Object.assign(row,{projectId:durable.id,projectHostSetupId:setup.id});
+    row.identity.executionHostId='local';
+    trees([main,row],{totalCount:2,truncated:false,hostScope:{hostIds:['local'],omittedHostIds:[]}});
     write('missing', {code:'repo_not_found', message:'missing repository'});
   }
   trees([row]);
@@ -82,10 +92,11 @@ async function fixture(t, mode, dual = false, preset = true, backup = false) {
   const change = fields => records.prepare('UPDATE agent_session_records SET record_json=?').run(record(fields));
   const bind = (chat, orcaWorkspaceId = workspaceId) =>
     updateMemberProfile({ projectId, role, orcaWorkspaceId, orcaChatSessionId: chat });
-  await bind(id, preset ? workspaceId : null);
+  if (!unbound) await bind(id, preset ? workspaceId : null);
   const status = await getTeamStatus({ worktreePath: tree('pm') });
   assert.equal(status.governance_mode, merged ? 'merged_pm' : 'three_tier');
-  const epicId = lead ? (await manageEpic({ worktreePath: worktree, action: 'create', sourceSessionId: id,
+  const addressed = lead && (!unbound || unbound === 'addressed');
+  const epicId = addressed ? (await manageEpic({ worktreePath: worktree, action: 'create', sourceSessionId: id,
     title: 'fixture', goal: 'report', archSpec: 'test' })).epic.id : null;
 
   if (backup) {
@@ -105,6 +116,10 @@ if (args[0] === 'project' && args[1] === 'list') {
   if (args[args.indexOf('--environment') + 1] !== 'local') process.exit(2);
   mark('P');
   output(read('projects'));
+} else if (args[0] === 'project' && args[1] === 'setups') {
+  if (args[args.indexOf('--host') + 1] !== 'local' || args[args.indexOf('--environment') + 1] !== 'local') process.exit(2);
+  mark('T');
+  output(read('setups'));
 } else if (args[0] === 'worktree' && args[1] === 'list') {
   const selector = args[args.indexOf('--repo') + 1];
   const physical = selector === 'path:' + __dirname + '/repo';
@@ -115,6 +130,16 @@ if (args[0] === 'project' && args[1] === 'list') {
     process.stdout.write(JSON.stringify({ok:false,error:read('missing')}));
     process.exitCode=1;
   } else output(read('trees'));
+} else if (args[0] === 'worktree' && args[1] === 'set') {
+  const arg = flag => args[args.indexOf(flag)+1];
+  if (arg('--environment') !== 'local' || arg('--worktree') !== 'identity:wt2:local:general_dev' ||
+      arg('--parent-worktree') !== 'identity:wt2:local:pm') process.exit(2);
+  const saved=read('trees');
+  const get = key => saved.worktrees.find(w=>'identity:'+w.identity?.key===arg(key));
+  const worktree=get('--worktree');
+  worktree.parentWorktreeId=get('--parent-worktree').id;
+  fs.writeFileSync(__dirname+'/trees',JSON.stringify(saved));
+  output({worktree});
 } else if (args[0] === 'agent' && args[1] === 'list') {
   mark('L');
   const inventory = JSON.parse(fs.readFileSync(__dirname + '/inventory'));
@@ -137,10 +162,12 @@ if (args[0] === 'project' && args[1] === 'list') {
   const inventory = (agents, truncated = false) =>
     fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify({ agents, truncated }));
   let onHost, count, onWorkspace, listings, onProjects;
+  const prompts=[];
   const orca = {
     host: {
-      has: key => ['workspace.list', 'agents.list'].includes(key) || (key==='project.list' && Boolean(onProjects)),
+      has: key => (key==='notifications.show' && unbound) || ['workspace.list', 'agents.list'].includes(key) || (key==='project.list' && Boolean(onProjects)),
       async call(key, options) {
+        if (key === 'notifications.show') { if(options.title.includes('需绑定主会话')) prompts.push(options); return; }
         if (key === 'project.list') return onProjects();
         if (key === 'workspace.list') {
           listings++;
@@ -168,7 +195,7 @@ if (args[0] === 'project' && args[1] === 'list') {
   const queued = () => listQueuedDeliveries(db, role);
   const rows = queued();
   assert.equal(rows.length, 5);
-  assert.ok(rows.every(r => r.target_session_id === (lead ? id : null)));
+  assert.ok(rows.every(r => r.target_session_id === (addressed ? id : null)));
   const replay = (changes = {}) => runImmediateTransaction(db, tx => {
     for (const r of rows) enqueuePendingDelivery(tx, {
       targetRole: role, targetSessionId: r.target_session_id, triggerEventId: r.trigger_event_id,
@@ -203,13 +230,14 @@ if (args[0] === 'project' && args[1] === 'list') {
   }
   const hold = async (options, label) => {
     const result = await poll(options);
-    assert.match(result, /^[LHWPA]+$/, label);
+    assert.match(result, /^[LHWPTA]+$/, label);
     verify(5);
     assert.ok(queued().every(r => r.attempts === 0 && !r.last_error), label);
     return result;
   };
   return { hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
     repo, alias, main, projectRow, write, register, link, aliasOnly, workspaceCalls:()=>listings,
+    durable,setup,prompts,tree,chatBinding:()=>db.prepare('SELECT orca_chat_session_id FROM member_profiles WHERE role=?').get(role).orca_chat_session_id,
     binding: () => db.prepare('SELECT orca_workspace_id FROM member_profiles WHERE role=?').get(role).orca_workspace_id,
     async reopen() { closeAllDbs(); db = await open(); } };
 }
@@ -495,7 +523,7 @@ test('rejection retries, unknown receipt is never retried or mistaken for delive
 function observation(t, f, label, calls, start) {
   const count = key => calls.split(key).length - 1;
   t.diagnostic(JSON.stringify({label, ms:Math.round(performance.now()-start),
-    workspace:f.workspaceCalls(), physical:count('W'), projects:count('P'), registered:count('A'),
+    workspace:f.workspaceCalls(), physical:count('W'), setups:count('T'), projects:count('P'), registered:count('A'),
     host:count('H'), cli:count('L'), send:count('S'), receipts:count('R'), pending:f.queued().length,
     attempts:f.queued().reduce((sum,r)=>sum+r.attempts,0)}));
 }
@@ -506,10 +534,14 @@ for (const mode of ['lead','merged']) for (const preset of [false,true]) for (co
     const f=await fixture(t,mode,true,preset);
     const before=f.binding();
     f.aliasOnly();
+    // Also retain installations in which the two namespaces happen to coincide.
+    f.write('projects',{projects:[{...f.durable,id:'repo'}]});
+    f.write('setups',{setups:[{...f.setup,projectId:'repo'}]});
+    f.trees([f.main,f.row].map(w=>({...w,projectId:'repo'})));
     const start=performance.now(), first=await f.poll({fields});
     observation(t,f,label,first,start);
     const second=await f.poll({fields});
-    assert.deepEqual([first,second],['LWPAHWPAHLS55R','']);
+    assert.deepEqual([first,second],['LWTPAHWTPAHLS55R','']);
     f.verify(0,5,1);
     assert.equal(f.binding(),before);
   });
@@ -591,7 +623,7 @@ test('untrusted registration, incomplete coverage or foreign Git tree cannot sup
   f.aliasOnly();
   f.register([p,{...p,hostId:'remote',id:'remote'}],{offlineHosts:['remote']});
   assert.equal((await read()).length,2);
-  assert.equal(await f.poll(),'LWPAHWPAHLS55R');
+  assert.equal(await f.poll(),'LWTPAHWTPAHLS55R');
   f.verify(0,5,1);
   assert.equal(f.binding(),null);
 });
@@ -620,7 +652,7 @@ for (const mode of ['lead','merged']) test(mode+' repeats alias checks at dispat
   f.aliasOnly();
   await f.hold({fields:done,workspaces:n=>({workspaces:[{...f.workspace,projectId:n===1?'repo':'other'}]})});
   await f.reopen();
-  assert.equal(await f.poll({fields:done}),'LWPAHWPAHLS55R');
+  assert.equal(await f.poll({fields:done}),'LWTPAHWTPAHLS55R');
   f.verify(0,5,1);
   assert.equal(await f.poll(),'');
   assert.equal(f.binding(),null);
@@ -656,7 +688,7 @@ for(const preset of [false,true]) test('backup revalidates the actual recipient 
   }});
   f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='original'").run();
   f.aliasOnly();
-  assert.equal(await f.poll(base),'LWPAHWPAHLS55R');
+  assert.equal(await f.poll(base),'LWTPAHWTPAHLS55R');
   f.verify(0,5,1);
   f.replay();
   await f.reopen();
@@ -676,10 +708,10 @@ for (const mode of ['lead','merged','backup']) test('slow live read never relaxe
   }});
   observation(t,f,'slow '+mode,calls,start);
   assert.ok(performance.now()-start>=2500);
-  assert.equal(calls,'LWPAHWPAHL');
+  assert.equal(calls,'LWTPAHWTPAHL');
   const retry=performance.now(), sent=await f.poll({fields});
   observation(t,f,'retry '+mode,sent,retry);
-  assert.equal(sent,'LWPAHWPAHLS55R');
+  assert.equal(sent,'LWTPAHWTPAHLS55R');
   f.verify(0,5,1);
   assert.equal(await f.poll({fields}),'');
   assert.equal(f.binding(),null);
@@ -697,7 +729,7 @@ test('worker project inventory is independent on each pass and cannot fail over 
     ()=>({projects:[{...f.projectRow,id:'other'}]}), ()=>({projects:[]}),
   ]) {
     let n=0;
-    assert.equal(await f.hold({fields,projects:()=>++n===1?complete:fail()}),'LWAHW');
+    assert.equal(await f.hold({fields,projects:()=>++n===1?complete:fail()}),'LWTPAH'+'WTP');
     assert.equal(n,2);
   }
   const roleFile=path.join(f.workspace.path,'.agent-role');
@@ -712,9 +744,198 @@ test('worker project inventory is independent on each pass and cannot fail over 
   const start=performance.now();
   const calls=await f.poll({fields,projects:()=>{count++;return complete;}});
   observation(t,f,'worker project.list reads '+count,calls,start);
-  assert.equal(calls,'LWAHWAHLS55R');
+  assert.equal(calls,'LWTPAH'+'WTPAHL'+'S55R');
   assert.equal(count,2);
   f.verify(0,5,1);
   assert.equal(f.binding(),null);
   assert.equal(await f.poll({fields}),'');
+});
+
+for (const mode of ['lead','merged']) for(const hostId of ['cli','repo','project']) {
+  for (const preset of [false,true]) for(const fields of [done,monitoring]) {
+    const name=['setup join',mode,hostId,preset?'bound':'empty',fields===done?'done':'monitoring'].join(' ');
+    test(name,async t=>{
+      const f=await fixture(t,mode,true,preset);
+      f.aliasOnly();
+      // The installed setup uses its repository ID as setup ID. Other
+      // installations need not share those values.
+      if (preset) {
+        f.write('setups',{setups:[{...f.setup,id:'repo'}]});
+        f.trees([f.main,f.row].map(w=>({...w,projectHostSetupId:'repo'})));
+      }
+      const original=f.binding();
+      let reads=0;
+      const projects=hostId==='cli'?undefined:()=>{
+        reads++;
+        return {projects:[{...f.projectRow,id:hostId}],truncated:false};
+      };
+      f.workspace.projectId=hostId==='cli'?'repo':hostId;
+      const start=performance.now(),calls=await f.poll({fields,projects});
+      observation(t,f,name,calls,start);
+      const again=await f.poll({fields,projects});
+      assert.equal(again,'');
+      assert.equal(calls,'LWTPAH'+'WTPAHL'+'S55R');
+      assert.equal(reads,hostId==='cli'?0:2);
+      f.verify(0,5,1);
+      assert.equal(f.binding(),original);
+    });
+  }
+}
+
+for(const mode of ['lead','merged']) test('unbound owner guidance '+mode,async t=>{
+  const f=await fixture(t,mode,true,false,false,true);
+  const first=await f.poll({fields:done});
+  const second=await f.poll({fields:done});
+  const guided=f.queued().filter(r=>r.last_error?.startsWith('governance_session_unbound:')).length;
+  t.diagnostic('unbound '+mode+' '+JSON.stringify({prompts:f.prompts.length,guided,queued:f.queued().length,
+    sends:(first+second).split('S').length-1}));
+  assert.doesNotMatch(first+second,/[SX]/);
+  assert.equal(f.chatBinding(),null);
+  assert.equal(f.binding(),null);
+  f.verify(5);
+  assert.equal(f.prompts.length,1);
+  assert.equal(guided,5);
+  assert.ok(f.queued().every(r=>r.attempts===0));
+  await f.bind('original',null);
+  assert.doesNotMatch(await f.poll({fields:{state:'waiting'}}),/[SX]/);
+  assert.equal(f.prompts.length,1);
+  f.verify(5);
+  assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+  f.verify(0,5,1);
+  assert.equal(await f.poll({fields:done}),'');
+  assert.equal(f.binding(),null);
+});
+
+test('CLI registration requires full local coverage and one complete project to setup to repository join',async t=>{
+  const f=await fixture(t,'lead',true,false);
+  const read=()=>listOrcaProjectWorktrees({repoPath:f.repo});
+  const {durable,setup}=f;
+  const setups=(rows,extra={})=>f.write('setups',{setups:rows,...extra});
+  const projects=(rows,extra={})=>f.write('projects',{projects:rows,...extra});
+  const inventory=(change,extra)=>f.trees([f.main,{...f.row,...change}],extra);
+  const bad=[
+    ()=>setups([]), ()=>setups([setup,setup]), ()=>setups([{...setup,id:'wrong'}]),
+    ()=>setups([{...setup,projectId:'other'}]), ()=>setups([{...setup,repoId:'other'}]),
+    ()=>setups([{...setup,setupState:'pending'}]), ()=>setups([{...setup,id:null}]),
+    ()=>setups([setup],{truncated:true}), ()=>setups([setup],{totalCount:2}),
+    ()=>projects([]), ()=>projects([durable],{truncated:true}), ()=>projects([durable,durable]),
+    ()=>projects([{...durable,id:'other'}]), ()=>projects([{...durable,kind:'folder'}]),
+    ()=>projects([{...durable,sourceRepoIds:['another']}]), ()=>projects([{...durable,sourceRepoIds:null}]),
+    ()=>projects([durable,{...durable,id:'other'}]),
+    ()=>projects([{...durable,sourceRepoIds:['repo','repo']}]),
+    ()=>setups([{...setup,repoId:'  '}]),
+    ()=>inventory({projectId:setup.repoId}), ()=>inventory({projectId:null}),
+    ()=>inventory({projectHostSetupId:'other'}), ()=>inventory({projectHostSetupId:null}),
+    ()=>inventory({repoId:durable.id}), ()=>inventory({id:durable.id+'::'+f.row.path}),
+    ()=>inventory({},{totalCount:3,truncated:false}),
+    ()=>inventory({},{hostScope:{hostIds:['local'],omittedHostIds:['local']}}),
+    ()=>inventory({},{hostScope:{hostIds:['other'],omittedHostIds:[]}}),
+    ()=>inventory({},{hostScope:{hostIds:['local']}}),
+  ];
+  for (const mutate of bad) {
+    f.aliasOnly();
+    mutate();
+    await assert.rejects(read(),mutate.toString());
+  }
+  f.aliasOnly();
+  inventory({},{totalCount:2,truncated:false,hostScope:{hostIds:['local'],omittedHostIds:['ssh:other']}});
+  assert.equal((await read()).length,2);
+  assert.equal((await listOrcaProjectWorktrees({repoPath:f.alias})).length,2);
+  assert.equal(f.binding(),null);
+});
+
+for(const mode of ['lead','merged']) test('local setup identity changes on the last read: '+mode,async t=>{
+  const f=await fixture(t,mode,true,false);
+  const {setup,durable}=f;
+  const mutations=[
+    ()=>f.write('projects',{projects:[durable],truncated:true}),
+    ()=>f.write('projects',{projects:[{...durable,sourceRepoIds:['other']}]}),
+    ()=>f.write('setups',{setups:[{...setup,hostId:'remote'}]}),
+    ()=>f.write('setups',{setups:[{...setup,id:'other'}]}),
+    ()=>f.write('setups',{setups:[{...setup,projectId:'different'}]}),
+    ()=>f.trees([f.main,{...f.row,projectHostSetupId:null}]),
+    ()=>f.trees([f.main,{...f.row,projectId:'wrong'}]),
+    ()=>f.trees([f.main,f.row],{totalCount:4}),
+    ()=>f.write('setups',{setups:[setup],totalCount:2}),
+    ()=>f.trees([f.main,f.row],{hostScope:{hostIds:[],omittedHostIds:['local']}}),
+    // Even a consistent replacement setup must not inherit a pending send.
+    ()=>{ f.write('setups',{setups:[{...setup,id:'next'}]});
+      f.trees([f.main,f.row].map(w=>({...w,projectHostSetupId:'next'}))); },
+  ];
+  const idle={sessionId:'native',state:'done'};
+  for(const mutate of mutations) {
+    f.aliasOnly();
+    await f.hold({fields:done,host(n){if(n===1)mutate();return [idle];}},mutate.toString());
+    assert.equal(f.binding(),null);
+  }
+  f.aliasOnly();
+  await f.hold({fields:done,projects:()=>({projects:[{...f.projectRow,id:'project'}]})});
+  await f.hold({fields:done,workspaces:n=>({workspaces:[{...f.workspace,projectId:n===1?'repo':'project'}]})});
+  await f.hold({fields:done,workspaces:n=>({workspaces:[f.workspace],totalCount:n})});
+  await f.hold({fields:done,host:n=>({agents:[idle],totalCount:n})});
+  f.workspace.projectId='other';
+  await f.hold({fields:done});
+  f.workspace.projectId='repo';
+  await f.reopen();
+  const sent=await f.poll({fields:done});
+  assert.equal(sent,'LWTPAH'+'WTPAHL'+'S55R');
+  f.verify(0,5,1);
+  assert.equal(await f.poll({fields:done}),'');
+  assert.equal(f.binding(),null);
+});
+
+test('modern direct selector and registered alias both verify the worktree setup before grouping',async t=>{
+  const f=await fixture(t,'lead',true);
+  f.aliasOnly();
+  const groupRow=role=>({
+    ...f.row,id:'repo::'+f.tree(role),path:f.tree(role),
+    identity:{key:'wt2:local:'+role,executionHostId:'local'},
+  });
+  const pm=groupRow('pm'), dev=groupRow('general_dev');
+  const members=[['lead',f.row],['pm',pm],['general_dev',dev]].map(([role,w])=>({
+    role,worktree_path:w.path,orca_workspace_id:'identity:'+w.identity.key,
+  }));
+  const grouped=async()=>applyOrcaWorktreeLayout({repoPath:f.repo,layout:'grouped',members});
+  f.trees([f.main,f.row,pm,dev]);
+  const result=await grouped();
+  assert.deepEqual([result.unchanged,result.changed,result.failed.length,result.skipped.length],[2,1,0,0]);
+  const next=await grouped();
+  assert.deepEqual([next.changed,next.unchanged],[0,3]);
+  fs.unlinkSync(path.join(path.dirname(f.repo),'missing'));
+  const direct=await grouped();
+  assert.deepEqual([direct.changed,direct.unchanged],[0,3]);
+  f.trees([f.main,f.row,pm,{...dev,projectHostSetupId:'wrong'}]);
+  await assert.rejects(grouped());
+  f.trees([f.main,f.row,pm,dev]);
+  assert.equal(await f.poll({fields:done}),'LWTPH'+'WTPHL'+'S55R');
+  f.verify(0,5,1);
+});
+
+test('a concurrent bind cannot trigger a stale prompt',async t=>{
+  const f=await fixture(t,'merged',true,false,false,true);
+  let changed=false;
+  const calls=await f.poll({fields:done,workspaces:async()=>{
+    if (!changed) { changed=true; await f.bind('original',null); }
+    return {workspaces:[f.workspace]};
+  }});
+  assert.ok(changed);
+  assert.doesNotMatch(calls,/[SX]/);
+  assert.equal(f.prompts.length,0);
+  assert.ok(f.queued().every(r=>!r.last_error && !r.attempts));
+  assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+  f.verify(0,5,1);
+});
+
+test('an explicit original address takes priority over an empty profile',async t=>{
+  const f=await fixture(t,'lead',true,false,false,'addressed');
+  f.aliasOnly();
+  assert.equal(f.chatBinding(),null);
+  await f.hold({fields:done,workspaces:()=>({workspaces:[],truncated:true})});
+  await f.hold({fields:{state:'waiting'}});
+  assert.equal(f.prompts.length,0);
+  assert.equal(await f.poll(),'LWTPAH'+'WTPAHL'+'S55R');
+  f.verify(0,5,1);
+  assert.equal(f.prompts.length,0);
+  assert.equal(f.binding(),null);
+  assert.equal(f.chatBinding(),null);
 });
