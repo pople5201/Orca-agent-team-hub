@@ -1513,6 +1513,9 @@ test('Orca activation leaves skills untouched and only issues links for a listen
         log: msg => logs.push(msg), events: { on() {} }, commands: { register() {} },
         panels: { post() {}, handle(name, fn) { methods.set(name, fn); } },
       });
+      await activate({ log: () => assert.fail('duplicate activation') });
+      assert.equal(logs.filter(line => line.includes('worker activating')).length, 1);
+      assert.ok(logs.some(line => line.includes('Skipped startup dependency sync and backlog replay')));
       const files = await request('skillTargets');
       assert.equal(files.length, 5);
       assert.ok(files.every(item => item.status === 'absent'));
@@ -3399,23 +3402,11 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
     const fakeHome = path.join(base, 'pnp-home');
     const fakeHubHome = path.join(fakeHome, '.team-hub');
     const fakePkg = path.join(base, 'pnp-plugin');
-    fs.mkdirSync(path.join(fakePkg, 'src', 'mcp'), { recursive: true });
-    fs.mkdirSync(path.join(fakePkg, 'skills', 'team-hub'), { recursive: true });
     fs.mkdirSync(path.join(fakeHome, '.claude', 'skills'), { recursive: true });
+    for (const name of ['src', 'skills', 'package.json', 'orca-plugin.json']) {
+      fs.cpSync(path.join(PROJECT_ROOT, name), path.join(fakePkg, name), { recursive: true });
+    }
     const fakeServerJs = path.join(fakePkg, 'src', 'mcp', 'server.js');
-    fs.writeFileSync(fakeServerJs, 'export function startStdioServer() {}\n', 'utf8');
-    fs.writeFileSync(path.join(fakePkg, 'skills', 'team-hub', 'SKILL.md'), '# Demo Skill\n', 'utf8');
-    fs.writeFileSync(
-      path.join(fakePkg, 'orca-plugin.json'),
-      JSON.stringify({
-        contributes: {
-          mcpServers: [
-            { name: 'team-hub', command: 'node', args: ['--no-warnings', '-e', 'mcp-entry.mjs'] },
-          ],
-        },
-      }),
-      'utf8'
-    );
     const bootRes = ensurePlugAndPlayBootstrap({
       pluginRoot: fakePkg,
       env: { TEAM_HUB_HOME: fakeHubHome },

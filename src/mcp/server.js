@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
-import { getLatestMcpSourceMtimeMs } from '../core/catalog.js';
 import { closeAllDbs } from '../core/db.js';
-import { startStdioHost } from './runtime-loader.js';
+import { isMainThread } from 'node:worker_threads';
 import {
   TeamHubError,
   arbitrateTask,
@@ -48,7 +47,6 @@ const MCP_RECOVERY_GUIDANCE = {
     '没有可确认的宿主重连入口时，保留原会话和任务并报告版本滞留，不用换聊、重绑、重启或结束客户端绕过。',
 };
 
-const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
 const BOOT_STARTED_AT = new Date().toISOString();
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -667,7 +665,7 @@ function makeRpcError(id, code, message, data) {
   return { jsonrpc: '2.0', id: id ?? null, error: err };
 }
 
-export async function handleJsonRpcMessage(msg, env = process.env) {
+export async function handleJsonRpcMessage(msg, env = process.env, runtime = null) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return makeRpcError(msg?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 Request');
   }
@@ -676,12 +674,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
   const { id, method, params = {} } = msg;
 
   // Notifications must NOT produce a response
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
-    return null;
-  }
-  if (isNotification && method.startsWith('notifications/')) {
-    return null;
-  }
+  if (isNotification) return null;
 
   try {
     if (method === 'initialize') {
@@ -727,8 +720,6 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
       }
       try {
         const result = await dispatchTool(toolName, params?.arguments, env);
-        const currentMtimeMs = getLatestMcpSourceMtimeMs();
-        const isStaleOnDisk = BOOT_SOURCE_MTIME_MS > 0 && currentMtimeMs > BOOT_SOURCE_MTIME_MS + 1000;
         const output =
           result && typeof result === 'object' && !Array.isArray(result)
             ? {
@@ -737,24 +728,13 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   version: SERVER_INFO.version,
                   governance_checks: true,
                   pid: process.pid,
-                  host_pid: Number(process.env.TEAM_HUB_RUNTIME_HOST_PID || process.pid),
-                  runtime_generation: Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0),
-                  runtime_switch_count: Math.max(
-                    0,
-                    Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0) - 1
-                  ),
-                  active_source_sha256: process.env.TEAM_HUB_RUNTIME_SOURCE_SHA256 || null,
-                  active_package_version: process.env.TEAM_HUB_RUNTIME_PACKAGE_VERSION || null,
+                  connection: runtime ? 'managed' : 'static',
+                  ...runtime,
                   recovery_guidance: MCP_RECOVERY_GUIDANCE,
                   tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
-                  stale_on_disk: isStaleOnDisk,
-                  ...(isStaleOnDisk
-                    ? {
-                        upgrade_notice:
-                          'Team-Hub MCP source was updated on disk since this process started. Reload MCP or open a fresh chat to activate newly added tools/fields.',
-                      }
-                    : {}),
+                  stale_on_disk: Boolean(runtime?.retained),
+                  ...(runtime?.retained && { upgrade_notice: '更新未就绪，保留上次成功加载的版本。' }),
                 },
               }
             : result;
@@ -792,7 +772,7 @@ function writeJsonLine(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-export function startStdioWorker() {
+export function startStdioServer() {
   const rl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
@@ -831,39 +811,18 @@ export function startStdioWorker() {
     }
   };
 
-  rl.on('close', () => {
-    chain.finally(() => {
-      shutdown();
-      process.exit(0);
-    });
-  });
+  rl.on('close', () => { chain.finally(shutdown); });
 
-  process.on('SIGINT', () => {
-    shutdown();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    shutdown();
-    process.exit(0);
-  });
+  const stop = () => { process.stdin.pause(); rl.close(); };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 
-  if (process.env.TEAM_HUB_MCP_SUPPRESS_READY !== '1') {
-    console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
-  }
-}
-
-export function startStdioServer() {
-  return startStdioHost({
-    currentSourcePath: fileURLToPath(import.meta.url),
-    env: process.env,
-  });
+  console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
 }
 
 // Run when executed directly as CLI / MCP entrypoint
 const isMain =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain && process.env.TEAM_HUB_MCP_WORKER === '1') {
-  startStdioWorker();
-} else if (isMain) {
+if (isMainThread && isMain) {
   startStdioServer();
 }

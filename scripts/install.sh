@@ -10,7 +10,6 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 INSTALL_MODE="install" # "install" | "dev"
 APPROVE_FINGERPRINT=""
 SKIP_ORCA="0"
-RESTART_STALE_MCP="0"
 
 usage() {
   cat <<'EOF'
@@ -41,7 +40,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --restart-mcp)
-      RESTART_STALE_MCP="1"
+      echo "    --restart-mcp now only checks for updates. Existing connections will stay open."
       shift
       ;;
     --skip-orca)
@@ -156,17 +155,15 @@ else
 fi
 
 # Detect stale running MCP processes without terminating an existing connection.
-MCP_CHECK_ACTION="inspect"
 node --no-warnings -e "
   import { pathToFileURL } from 'node:url';
   const mod = await import(pathToFileURL(process.argv[1]).href);
-  const action = process.argv[2];
   const st = await mod.inspectRunningMcpProcesses();
   if (st.stale_count > 0) {
     console.log('    [WARN] Detected ' + st.stale_count + ' possibly old team-hub MCP process(es) (PID: ' + st.stale_processes.map(p => p.pid).join(', ') + ').');
     console.log('           Existing connections are retained. Stable hosts migrate on the next safe request; no MCP process is terminated.');
   }
-" "${PROJECT_DIR}/src/core/catalog.js" "$MCP_CHECK_ACTION" || true
+" "${PROJECT_DIR}/src/core/catalog.js" || true
 
 MCP_ENTRY_ABS="${HOME}/.team-hub/mcp-entry.mjs"
 DAEMON_ABS="${PROJECT_DIR}/src/daemon/web-server.js"

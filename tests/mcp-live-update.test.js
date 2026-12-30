@@ -1,260 +1,271 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { closeAllDbs } from '../src/core/db.js';
-import { ensurePlugAndPlayBootstrap } from '../src/core/catalog.js';
-import { provisionGitTeamProject } from '../src/core/provision.js';
+import { lab, modes, packet, roundTrip } from './mcp-lab.mjs';
+import { activationFor } from '../src/mcp/runtime-loader.js';
 
-const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const server = root => path.join(root,'src/mcp/server.js');
+const change = (file, from, to) => {
+  const old = fs.readFileSync(file, 'utf8');
+  assert.ok(old.includes(from));
+  fs.writeFileSync(file, old.replace(from, to));
+  fs.utimesSync(file, 10, 10);
+};
 
-function copyPackage(source, target) {
-  fs.mkdirSync(target, { recursive: true });
-  fs.cpSync(path.join(source, 'src'), path.join(target, 'src'), { recursive: true });
-  for (const file of ['orca-plugin.json', 'package.json']) {
-    fs.copyFileSync(path.join(source, file), path.join(target, file));
-  }
-}
-
-class JsonRpcClient {
-  constructor(child) {
-    this.child = child;
-    this.buffer = '';
-    this.waiters = [];
-    this.unexpected = [];
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
-      this.buffer += chunk;
-      for (;;) {
-        const newline = this.buffer.indexOf('\n');
-        if (newline < 0) break;
-        const line = this.buffer.slice(0, newline).trim();
-        this.buffer = this.buffer.slice(newline + 1);
-        if (!line) continue;
-        const message = JSON.parse(line);
-        const waiter = this.waiters.shift();
-        if (waiter) waiter.resolve(message);
-        else this.unexpected.push(message);
+for (const mode of modes) {
+  test(mode + ' keeps the last good runtime through invalid activations with and without the original package', () =>
+    lab(mode, async f => {
+      const { a, b, entry, boot, status, rpc, list } = f;
+      await f.init();
+      const original = await list(2);
+      fs.writeFileSync(entry,'// incomplete activation');
+      assert.deepEqual(await list(3),original);
+      boot(a);
+      assert.deepEqual(await list(4),original);
+      change(server(b), 'Inspect live project status', 'Check live project status');
+      boot(b);
+      const current = await status(5);
+      assert.equal(current.runtime_generation,2);
+      assert.equal(current.active_source_sha256,activationFor(b).digest);
+      const toolsB = await list(6);
+      assert.notDeepEqual(toolsB,original);
+      const moved = a + '-retired';
+      let id = 7;
+      for (const retired of [false,true]) {
+        if (retired) fs.renameSync(a,moved);
+        for (const damage of [
+          () => fs.unlinkSync(entry),
+          () => fs.chmodSync(entry,0),
+          () => fs.writeFileSync(entry,'// incomplete activation'),
+          () => fs.writeFileSync(entry,fs.readFileSync(entry,'utf8').replace(b,b + '-missing')),
+          () => fs.writeFileSync(entry,'// team-hub-mcp-target: ' + server(retired ? moved : a)),
+          () => { fs.renameSync(entry,entry + '.saved'); fs.symlinkSync(entry + '.saved',entry); },
+        ]) {
+          damage();
+          rpc(packet(undefined,'notifications/cancelled'));
+          const retained = await status(id++);
+          assert.equal(retained.runtime_generation,2);
+          assert.equal(retained.thread_id,current.thread_id);
+          assert.equal(retained.active_source_sha256,current.active_source_sha256);
+          assert.ok(retained.retained);
+          assert.deepEqual(await list(id++),toolsB);
+          if (fs.lstatSync(entry,{throwIfNoEntry:false})?.isSymbolicLink()) {
+            fs.unlinkSync(entry);
+            fs.unlinkSync(entry + '.saved');
+          }
+          boot(b);
+          assert.equal((await status(id++)).thread_id,current.thread_id);
+        }
       }
-    });
-    child.stdout.on('error', (err) => this.#fail(err));
-    child.on('error', (err) => this.#fail(err));
-    child.on('exit', (code) => {
-      if (code !== 0) this.#fail(new Error(`MCP host exited ${code}`));
-    });
-  }
+      await f.claim(id++);
+      await f.call(id++,'task_arbitrate',f.comment);
+      assert.equal(f.db.prepare('SELECT count(*) n FROM task_comments').get().n,1);
+      fs.renameSync(moved,a);
+      boot(a);
+      assert.equal((await status(id++)).runtime_generation,3);
+      assert.deepEqual(await list(id++),original);
+      assert.equal(f.changes.length,2);
+    }));
 
-  #fail(error) {
-    for (const waiter of this.waiters.splice(0)) waiter.reject(error);
-  }
+  test(mode + ' ignores notifications on first failure, recovers, then moves to a new activation after A disappears', () =>
+    lab(mode, async f => {
+      // The program has a stdin reader but has never received a request.
+      // Use a failed initial import rather than racing Node loading the entry.
+      const { a,b,entry,boot,rpc,list,status } = f;
+      fs.unlinkSync(path.join(a,'src/core/playbooks.js'));
+      rpc(packet(undefined,'notifications/initialized'));
+      rpc(f.request(undefined,'task_arbitrate',f.comment));
+      assert.equal((await rpc(packet(0,'ping'))).error.code,-32001);
+      fs.copyFileSync(path.join(b,'src/core/playbooks.js'),path.join(a,'src/core/playbooks.js'));
+      boot(a);
+      await f.init();
+      assert.equal((await list(2)).length,11);
+      assert.equal((await status(3)).runtime_generation,1);
+      boot(b);
+      fs.renameSync(a,a + '-removed');
+      assert.equal((await status(4)).runtime_generation,2);
+      fs.writeFileSync(entry,'// partial');
+      rpc(packet(undefined,'notifications/cancelled'));
+      assert.equal((await status(5)).runtime_generation,2);
+      assert.deepEqual(f.received,[0,1,2,3,4,5]);
+      assert.equal(f.db.prepare('SELECT count(*) n FROM task_comments').get().n,0);
+    }));
 
-  request(message) {
-    return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
-      this.child.stdin.write(`${JSON.stringify(message)}\n`);
-    });
-  }
+  test(mode + ' rechecks dependency-only, same-path and backward mtime changes at activation', () =>
+    lab(mode, async f => {
+      const { a,b,boot,status,call } = f;
+      await f.init();
+      const initial = await status(2);
+      const file = path.join(a,'src/core/playbooks.js');
+      const mtime = fs.statSync(file).mtime;
+      change(file,'交付复现命令','附复现命令');
+      fs.utimesSync(file,mtime,mtime);
+      assert.equal((await status(3)).thread_id,initial.thread_id);
+      assert.equal(boot(a),true);
+      const update = await call(4,'team_status',{include_events:false});
+      assert.match(update.role_guide,/附复现命令/);
+      assert.equal(update.mcp_runtime.runtime_generation,2);
+      assert.notEqual(update.mcp_runtime.active_source_sha256,initial.active_source_sha256);
+      fs.copyFileSync(path.join(b,'src/core/playbooks.js'),file);
+      fs.utimesSync(file,1,1);
+      boot(a);
+      assert.equal((await status(5)).active_source_sha256,initial.active_source_sha256);
+      assert.equal((await status(6)).runtime_generation,3);
+      assert.equal(f.changes.length,0);
+    }));
 
-  notify(message) {
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
-  }
+  test(mode + ' bounds startup, cleans a silent candidate and handles invalid imports without replay', () =>
+    lab(mode, async f => {
+      const { a,b,boot,status,root,rpc } = f;
+      await f.init();
+      const old = await status(2);
+      const marker = path.join(root,'unready');
+      fs.writeFileSync(server(b),`
+        import fs from 'node:fs';
+        setInterval(() => fs.appendFileSync(${JSON.stringify(marker)}, 'x'), 20);
+        await new Promise(() => {});
+      `);
+      boot(b);
+      const start = Date.now();
+      const kept = await status(3);
+      const duration = Date.now() - start;
+      assert.ok(duration >= 1400 && duration < 4000);
+      assert.equal(kept.thread_id,old.thread_id);
+      const size = fs.statSync(marker).size;
+      assert.ok(size > 0);
+      rpc(packet(undefined,'notifications/initialized'));
+      assert.equal((await status(4)).thread_id,old.thread_id);
+      assert.equal(fs.statSync(marker).size,size);
+      fs.writeFileSync(server(b),'export default ;');
+      boot(b);
+      assert.equal((await status(5)).thread_id,old.thread_id);
+      fs.copyFileSync(server(a),server(b));
+      boot(b);
+      assert.equal((await status(6)).runtime_generation,2);
+      assert.equal(fs.statSync(marker).size,size);
+      process.stdout.write(mode + ' probe cleanup ms=' + duration + '\n');
+    }));
 
-  async waitForQuiet(ms = 100) {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    assert.deepEqual(this.unexpected, []);
-  }
-
-  async close() {
-    if (this.child.exitCode !== null) return;
-    this.child.stdin.end();
-    await new Promise((resolve, reject) => {
-      this.child.once('error', reject);
-      this.child.once('close', resolve);
-    });
-  }
+  test(mode + ' finishes in-flight work once, then handles the queued requests and a legal rollback', () =>
+    lab(mode, async f => {
+      change(server(f.b),'Inspect live project status','Read live project status');
+      await roundTrip(f);
+      assert.equal(f.changes.length,2);
+    }));
 }
 
-function startHost({ packageRoot, hubHome, direct }) {
-  const entry = path.join(hubHome, 'mcp-entry.mjs');
-  const executable = direct ? path.join(packageRoot, 'src', 'mcp', 'server.js') : entry;
-  const child = spawn(process.execPath, ['--no-warnings', executable], {
-    cwd: packageRoot,
-    env: {
-      ...process.env,
-      TEAM_HUB_HOME: hubHome,
-      ORCA_USER_DATA_PATH: path.dirname(hubHome),
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  return new JsonRpcClient(child);
-}
+test('private activation rejects altered packages, links, extra entry code and caller overrides', () =>
+  lab('manifest', async f => {
+    await f.init();
+    const initial = await f.status(2);
+    const trap = path.join(f.root,'unexpected');
+    const malicious = "import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(trap) + ", 'ran');";
+    fs.writeFileSync(server(f.b),malicious);
+    fs.writeFileSync(path.join(f.root, 'sample', 'server.js'),malicious);
+    fs.appendFileSync(f.entry,'\n' + malicious);
+    const held = await f.status(3);
+    assert.ok(held.retained);
+    assert.equal(held.thread_id,initial.thread_id);
+    f.boot(f.a);
+    const spoof = await f.call(4,'team_status',{ target:server(f.b), pluginRoot:f.b });
+    assert.equal(spoof.mcp_runtime.thread_id,initial.thread_id);
+    const real = server(f.a);
+    fs.renameSync(real,real + '.saved');
+    fs.symlinkSync(server(f.b),real);
+    assert.throws(() => f.boot(f.a));
+    assert.ok((await f.status(5)).retained);
+    fs.unlinkSync(real);
+    fs.renameSync(real + '.saved',real);
+    fs.appendFileSync(real,'\n' + malicious);
+    assert.ok((await f.status(6)).retained);
+    assert.ok(!fs.existsSync(trap));
+    const manifest = path.join(f.b,'orca-plugin.json');
+    const text = fs.readFileSync(manifest,'utf8');
+    fs.writeFileSync(manifest,text.replace('"id": "team-hub"', '"id": "other"'));
+    assert.throws(() => f.boot(f.b));
+    fs.unlinkSync(manifest);
+    fs.symlinkSync(path.join(f.a,'orca-plugin.json'),manifest);
+    assert.throws(() => f.boot(f.b));
+    assert.ok(!fs.existsSync(trap));
+  }));
 
-async function initialize(client) {
-  const response = await client.request({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'task008-live-update-test', version: '1' },
-    },
-  });
-  assert.equal(response.result.serverInfo.name, 'team-hub');
-  assert.equal(response.result.serverInfo.version, '1.5.1');
-  client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
-}
+test('a lost receipt gets one explicit error, no replay, and a usable next runtime', () =>
+  lab('direct', async f => {
+    await f.init();
+    await f.claim(2);
+    change(server(f.b), 'const output =', "if (toolName === 'task_arbitrate') process.exit(1); const output =");
+    f.boot(f.b);
+    const reply = await f.rpc(f.request(3,'task_arbitrate',{...f.comment,expected_version:undefined}));
+    assert.equal(reply.error.code,-32002);
+    assert.equal((await f.status(4)).runtime_generation,3);
+    assert.equal(f.db.prepare('SELECT count(*) n FROM task_comments').get().n,1);
+    assert.deepEqual(f.received,[1,2,3,4]);
+  }));
 
-async function toolList(client, id) {
-  const response = await client.request({ jsonrpc: '2.0', id, method: 'tools/list', params: {} });
-  assert.equal(response.result.tools.length, 11);
-  return response.result.tools;
-}
+test('restricted web clients retain their tool set and cannot claim after migration', () =>
+  lab('manifest', async f => {
+    await f.init();
+    const tools = await f.list(2);
+    assert.ok(!tools.some(t=>t.name === 'task_claim'));
+    assert.equal(tools.length,5);
+    f.boot(f.b);
+    assert.deepEqual(await f.list(3),tools);
+    const denied = await f.rpc(f.request(4,'task_claim',{}));
+    assert.equal(JSON.parse(denied.result.content[0].text).error.code,'PERMISSION_DENIED');
+  }, {web:true}));
 
-async function runtimeMetadata(client, id, worktreePath) {
-  const response = await client.request({
-    jsonrpc: '2.0',
-    id,
-    method: 'tools/call',
-    params: {
-      name: 'team_status',
-      arguments: { worktree_path: worktreePath },
-    },
-  });
-  const payload = JSON.parse(response.result.content[0].text);
-  return payload.mcp_runtime;
-}
+test('repeated switches close retired workers and unchanged activations do not reload', () =>
+  lab('direct', async f => {
+    await f.init();
+    const logs = [f.a,f.b].map(dir => path.join(dir,'ticks'));
+    for (const [index,dir] of [f.a,f.b].entries()) {
+      fs.appendFileSync(server(dir),`
+        import fs from 'node:fs';
+        const tick = () => fs.appendFileSync(${JSON.stringify(logs[index])},'x');
+        tick();
+        setInterval(tick,10);
+      `);
+    }
+    for (let i=0; i<12; i++) {
+      const dir = i%2 ? f.b : f.a;
+      assert.ok(f.boot(dir));
+      const result = await f.status(2*i+2);
+      assert.equal(result.runtime_generation,i+2);
+      assert.equal(f.boot(dir),false);
+      assert.equal((await f.status(2*i+3)).thread_id,result.thread_id);
+      if (i) {
+        const retired = logs[(i+1)%2];
+        const size = fs.statSync(retired).size;
+        await new Promise(resolve => setTimeout(resolve,35));
+        assert.equal(fs.statSync(retired).size,size);
+      }
+    }
+    assert.equal(f.changes.length,0);
+  }));
 
-test('stable stdio host switches same-path source and dependency fingerprints without reconnecting', async (t) => {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'task008-live-update-')));
-  const hubHome = path.join(base, '.team-hub');
-  const repoRoot = path.join(base, 'projects', 'mcp-probe');
-  fs.mkdirSync(path.dirname(repoRoot), { recursive: true });
-  fs.mkdirSync(path.join(base, 'worktrees'), { recursive: true });
-  execFileSync('git', ['init', '-q', '-b', 'main', repoRoot]);
-  execFileSync('git', ['-C', repoRoot, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
-    'commit', '--allow-empty', '-qm', 'initial']);
-  const project = await provisionGitTeamProject({
-    repoPath: repoRoot,
-    roles: ['lead'],
-    env: { TEAM_HUB_HOME: hubHome, ORCA_USER_DATA_PATH: base },
-  });
-  const probeWorktree = project.members[0].worktree_path;
-
-  t.after(() => {
-    closeAllDbs();
-    fs.rmSync(base, { recursive: true, force: true });
-  });
-
-  for (const direct of [false, true]) {
-    const packageRoot = path.join(base, direct ? 'package-direct-a' : 'package-manifest-a');
-    const nextPackageRoot = path.join(base, direct ? 'package-direct-b' : 'package-manifest-b');
-    copyPackage(PROJECT_ROOT, packageRoot);
-    copyPackage(PROJECT_ROOT, nextPackageRoot);
-    ensurePlugAndPlayBootstrap({ pluginRoot: packageRoot, env: { TEAM_HUB_HOME: hubHome } });
-    const client = startHost({ packageRoot, hubHome, direct });
-    await initialize(client);
-    client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    await client.waitForQuiet();
-    const beforeTools = await toolList(client, direct ? 10 : 2);
-    const beforeRuntime = await runtimeMetadata(client, direct ? 11 : 3, probeWorktree);
-    assert.equal(beforeRuntime.host_pid > 0, true);
-    assert.equal(beforeRuntime.runtime_generation, 1);
-    assert.equal(beforeRuntime.runtime_switch_count, 0);
-    assert.match(beforeRuntime.active_source_sha256, /^[0-9a-f]{64}$/);
-    assert.equal(beforeRuntime.active_package_version, '1.1.0');
-    assert.match(beforeRuntime.recovery_guidance.safe_boundary, /下一次安全调用/);
-
-    const serverPath = path.join(packageRoot, 'src', 'mcp', 'server.js');
-    const originalServer = fs.readFileSync(serverPath, 'utf8');
-    fs.writeFileSync(
-      serverPath,
-      originalServer.replace(
-        'Inspect live project status',
-        'Inspect live project status after a same-path runtime update'
-      ),
-      'utf8'
-    );
-    const afterTools = await toolList(client, direct ? 12 : 4);
-    assert.notDeepEqual(afterTools, beforeTools);
-    const afterRuntime = await runtimeMetadata(client, direct ? 13 : 5, probeWorktree);
-    assert.equal(afterRuntime.host_pid, beforeRuntime.host_pid);
-    assert.equal(afterRuntime.runtime_generation, 2);
-    assert.equal(afterRuntime.runtime_switch_count, 1);
-    assert.notEqual(afterRuntime.pid, beforeRuntime.pid);
-
-    const governancePath = path.join(packageRoot, 'src', 'core', 'governance.js');
-    const originalGovernance = fs.readFileSync(governancePath, 'utf8');
-    fs.writeFileSync(governancePath, `${originalGovernance}\n// dependency fingerprint probe\n`, 'utf8');
-    const dependencyRuntime = await runtimeMetadata(client, direct ? 14 : 6, probeWorktree);
-    assert.equal(dependencyRuntime.host_pid, beforeRuntime.host_pid);
-    assert.equal(dependencyRuntime.runtime_generation, 3);
-    assert.equal(dependencyRuntime.runtime_switch_count, 2);
-    assert.notEqual(dependencyRuntime.pid, afterRuntime.pid);
-
-    fs.writeFileSync(serverPath, 'export default ;\n', 'utf8');
-    const retainedTools = await toolList(client, direct ? 15 : 7);
-    assert.deepEqual(retainedTools, afterTools);
-    const retainedRuntime = await runtimeMetadata(client, direct ? 16 : 8, probeWorktree);
-    assert.equal(retainedRuntime.runtime_generation, 3);
-    assert.equal(retainedRuntime.runtime_switch_count, 2);
-    assert.equal(retainedRuntime.host_pid, beforeRuntime.host_pid);
-    assert.equal(retainedRuntime.recovery_guidance.unsupported_host.length > 0, true);
-
-    fs.writeFileSync(
-      path.join(nextPackageRoot, 'src', 'mcp', 'server.js'),
-      "import readline from 'node:readline'; readline.createInterface({ input: process.stdin });\n",
-      'utf8'
-    );
-    ensurePlugAndPlayBootstrap({ pluginRoot: nextPackageRoot, env: { TEAM_HUB_HOME: hubHome } });
-    const retainedAfterProbeTimeout = await toolList(client, direct ? 17 : 9);
-    assert.deepEqual(retainedAfterProbeTimeout, afterTools);
-    const runtimeAfterProbeTimeout = await runtimeMetadata(client, direct ? 18 : 10, probeWorktree);
-    assert.equal(runtimeAfterProbeTimeout.runtime_generation, 3);
-    assert.equal(runtimeAfterProbeTimeout.runtime_switch_count, 2);
-
-    copyPackage(PROJECT_ROOT, nextPackageRoot);
-    ensurePlugAndPlayBootstrap({ pluginRoot: nextPackageRoot, env: { TEAM_HUB_HOME: hubHome } });
-    const movedPackage = path.join(base, direct ? 'package-direct-old' : 'package-manifest-old');
-    fs.renameSync(packageRoot, movedPackage);
-    const movedRuntime = await runtimeMetadata(client, direct ? 19 : 11, probeWorktree);
-    assert.equal(movedRuntime.runtime_generation, 4);
-    assert.equal(movedRuntime.runtime_switch_count, 3);
-    assert.equal(movedRuntime.host_pid, beforeRuntime.host_pid);
-
-    await client.close();
-  }
-});
-
-test('notifications stay silent when the active target is incomplete or cannot start', async (t) => {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'task008-notification-')));
-  const packageRoot = path.join(base, 'package');
-  const hubHome = path.join(base, '.team-hub');
-  copyPackage(PROJECT_ROOT, packageRoot);
-  ensurePlugAndPlayBootstrap({ pluginRoot: packageRoot, env: { TEAM_HUB_HOME: hubHome } });
-  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-
-  const client = startHost({ packageRoot, hubHome, direct: false });
-  await initialize(client);
-  fs.writeFileSync(path.join(hubHome, 'mcp-entry.mjs'), '// incomplete activation\n', 'utf8');
-  client.notify({ jsonrpc: '2.0', method: 'notifications/cancelled' });
-  await client.waitForQuiet();
-  const fallback = await client.request({ jsonrpc: '2.0', id: 2, method: 'ping' });
-  assert.deepEqual(fallback.result, {});
-
-  const oldPackage = path.join(base, 'old-package');
-  fs.renameSync(packageRoot, oldPackage);
-  fs.writeFileSync(
-    path.join(hubHome, 'mcp-entry.mjs'),
-    `// team-hub-mcp-target: ${path.join(base, 'missing-package', 'src', 'mcp', 'server.js')}\n`,
-    'utf8'
-  );
-  client.notify({ jsonrpc: '2.0', method: 'notifications/cancelled' });
-  await client.waitForQuiet();
-  const failed = await client.request({ jsonrpc: '2.0', id: 3, method: 'ping' });
-  assert.equal(failed.error.code, -32001);
-  await client.close();
-});
+test('unverified local modules and superseded candidates cannot enter service', () =>
+  lab('direct', async f => {
+    await f.init();
+    const old = await f.status(2);
+    const marker = path.join(f.root,'escaped');
+    const rogue = path.join(f.root,'other.mjs');
+    fs.writeFileSync(rogue,"import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(marker) + ", 'ran');");
+    fs.appendFileSync(server(f.b),"\nimport '../../" + "../other.mjs';\n");
+    f.boot(f.b);
+    assert.equal((await f.status(3)).thread_id,old.thread_id);
+    assert.ok(!fs.existsSync(marker));
+    fs.copyFileSync(server(f.a),server(f.b));
+    fs.appendFileSync(server(f.b),`
+      import fs from 'node:fs';
+      fs.writeFileSync(${JSON.stringify(marker)}, 'loading');
+      await new Promise(resolve => setTimeout(resolve, 250));
+    `);
+    f.boot(f.b);
+    const during = f.status(4);
+    for (let i=0; i<100 && !fs.existsSync(marker); i++) await new Promise(resolve => setTimeout(resolve,10));
+    assert.equal(fs.readFileSync(marker,'utf8'),'loading');
+    f.boot(f.a);
+    assert.equal((await during).thread_id,old.thread_id);
+    assert.equal((await f.status(5)).runtime_generation,1);
+  }));

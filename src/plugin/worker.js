@@ -2379,7 +2379,17 @@ async function applyLayoutAfterProvision(orca, projectId, roles = null, { before
   return result;
 }
 
-export default async function activate(orca) {
+// Repeated host callbacks must not register a second watcher or drain twice.
+let activation;
+export default function activate(orca) {
+  return activation ??= startPlugin(orca).catch(async error => {
+    await disposePlugin();
+    activation = null;
+    throw error;
+  });
+}
+
+async function startPlugin(orca) {
   orca.log('Team-Hub worker activating');
   let changedRuntime = true;
   try {
@@ -3563,13 +3573,13 @@ export default async function activate(orca) {
     })
   );
 
-  // Gracefully restart stale team-hub MCP server.js processes started before the latest upgrade
+  // Compatibility handler for older panels. Inspection only.
   disposables.push(
     orca.panels.handle('team-hub.restartStaleMcp', async () => {
       try {
         const res = await restartStaleMcpProcesses();
         orca.panels.post('team-hub.updated', {
-          reason: 'stale_mcp_restarted',
+          reason: 'mcp_checked',
           utc_now: utcNow(),
         });
         return res;
@@ -4364,6 +4374,13 @@ export default async function activate(orca) {
 }
 
 export async function deactivate() {
+  if (!activation) return;
+  await activation;
+  try { await disposePlugin(); }
+  finally { activation = null; }
+}
+
+async function disposePlugin() {
   if (eventWatchTimer) {
     clearInterval(eventWatchTimer);
     eventWatchTimer = null;
