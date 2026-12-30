@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ensurePlugAndPlayBootstrap } from '../src/core/catalog.js';
 import { closeAllDbs, getProjectDbById, runImmediateTransaction } from '../src/core/db.js';
 import { createTask, enqueuePendingDelivery, listQueuedDeliveries, manageEpic } from '../src/core/engine.js';
-import { provisionGitTeamProject } from '../src/core/provision.js';
+import { bindPrimaryChatSession, provisionGitTeamProject } from '../src/core/provision.js';
 import { activationFor } from '../src/mcp/runtime-loader.js';
 
 export const here = fileURLToPath(new URL('..', import.meta.url));
@@ -39,6 +39,7 @@ function connection(mode, pkg, env, cwd) {
   const pending = new Map();
   const received = [], sent = [], changes = [];
   let fault;
+  const stats = { handshakes:0 };
   function failed(err) {
     fault ||= err;
     for (const p of pending.values()) p.reject(fault);
@@ -65,6 +66,7 @@ function connection(mode, pkg, env, cwd) {
   function rpc(request) {
     if (fault) throw fault;
     const { id } = request;
+    if (request.method === 'initialize') assert.equal(++stats.handshakes,1);
     if (id === undefined) {
       child.stdin.write(JSON.stringify(request) + '\n');
       return;
@@ -90,7 +92,7 @@ function connection(mode, pkg, env, cwd) {
     } finally { clearTimeout(timeout); }
   }
   return {
-    child, rpc, received, changes, close,
+    child, rpc, received, changes, close, stats,
     async init() {
       const reply = await rpc(packet(1, 'initialize', { protocolVersion:'2025-03-26',
         capabilities:{}, clientInfo:{ name:'local-test', version:'1' } }));
@@ -133,12 +135,24 @@ export async function lab(mode, run, { first = here, second = here, web = false 
     const queue = listQueuedDeliveries(db, 'pm').map(row => row.id);
     const a = copyPackage(first, path.join(root, 'release a'));
     const b = copyPackage(second, path.join(root, 'release b'));
-    const boot = pluginRoot => ensurePlugAndPlayBootstrap({ pluginRoot, env }).mcp_entry_updated;
+    const installers = new Map();
+    if (first !== here || second !== here) {
+      for (const dir of [a,b]) {
+        const catalog = await import(pathToFileURL(path.join(dir,'src/core/catalog.js')));
+        installers.set(dir,catalog.ensurePlugAndPlayBootstrap);
+      }
+    }
+    const boot = (pluginRoot, installer = pluginRoot) => {
+      const activate = installers.get(installer) || ensurePlugAndPlayBootstrap;
+      return activate({ pluginRoot, env }).mcp_entry_updated;
+    };
     assert.equal(boot(a), true);
     assert.equal(boot(a), false);
     const worktree = role('general_dev');
     const caller = { worktree_path:worktree, claimed_role:'general_dev' };
-    const clientEnv = { ...env, TEAM_HUB_MCP_SERVER_PATH:path.join(repo, 'server.js') };
+    const sessionId = randomUUID();
+    await bindPrimaryChatSession({ projectId:project.project_id, role:'general_dev', sessionId, env });
+    const clientEnv = { ...env, ORCA_AGENT_SESSION_ID:sessionId, TEAM_HUB_MCP_SERVER_PATH:path.join(repo, 'server.js') };
     if (web) clientEnv.TEAM_HUB_WEB_LEAD = '1';
     client = connection(mode, a, clientEnv, worktree);
     const request = (id, name, args) => packet(id, 'tools/call', { name, arguments:{ ...caller, ...args } });
@@ -146,6 +160,8 @@ export async function lab(mode, run, { first = here, second = here, web = false 
       const frame = await client.rpc(request(id, name, args));
       assert.ok(!frame.error && frame.result?.isError === false, 'failed call ' + id);
       const body = JSON.parse(frame.result.content[0].text);
+      const member = db.prepare('SELECT orca_chat_session_id FROM member_profiles WHERE role=?').get('general_dev');
+      assert.ok(member.orca_chat_session_id === sessionId);
       assert.equal(body.identity.role, 'general_dev');
       assert.equal(body.identity.worktreeRoot, worktree);
       assert.equal(body.mcp_runtime.host_pid, client.child.pid);
@@ -194,11 +210,13 @@ export async function roundTrip(f, verify = () => {}) {
   let results;
   try {
     const write = call(5,'task_arbitrate',comment);
+    write.catch(() => {}); // Retain the assertion for Promise.all below while we hold the lock.
     const limit = Date.now() + 2500;
     while (fs.statSync(registry).ino === inode && Date.now() < limit) await sleep(5);
     assert.notEqual(fs.statSync(registry).ino, inode);
     assert.equal(boot(b), true);
     results = Promise.all([write, status(6), list('6'), rpc(packet(7,'ping'))]);
+    results.catch(() => {});
     await sleep(1600);
   } finally { db.exec('ROLLBACK'); }
   const [written, after, toolsB, ping] = await results;
@@ -218,5 +236,5 @@ export async function roundTrip(f, verify = () => {}) {
   assert.equal(restored.active_source_sha256,before.active_source_sha256);
   assert.deepEqual(await list(10), toolsA);
   assert.deepEqual(f.received,[1,2,3,4,5,6,'6',7,8,9,10]);
-  verify({ version, before, after, restored, toolsA, toolsB });
+  verify({ version, before, after, restored, toolsA, toolsB, written:written.mcp_runtime });
 }

@@ -27,7 +27,7 @@ parentPort.on('message', async ({ close, message, retained }) => {
   }
   const response = await handleJsonRpcMessage(message, process.env, {
     ...runtime, thread_id: threadId, retained,
-  });
+  }, { entry: workerData.entry, key: workerData.key });
   parentPort.postMessage({ kind: 'reply', response });
 });
 parentPort.postMessage({ kind: 'ready', tools: list.result.tools });

@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
 import { closeAllDbs } from '../core/db.js';
 import { isMainThread } from 'node:worker_threads';
+import { runtimeStatus } from './recovery.js';
 import {
   TeamHubError,
   arbitrateTask,
@@ -31,20 +32,7 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.5.1',
-};
-
-const MCP_RECOVERY_GUIDANCE = {
-  safe_boundary:
-    '保留当前主 stdio。当前请求按已加载版本完成，下一次安全调用才会切换到新的合法激活版本。',
-  old_static_connection:
-    '旧静态连接可能继续返回旧工具定义。不要通过重启进程、换聊或重绑来伪造热切换，按宿主支持的 MCP 重连入口处理。',
-  disconnected_connection:
-    '先核对上一笔请求是否已落账，结果不明时不要重放。由宿主支持的同会话重连入口重新握手，再核对角色、原任务、工具表和活动 SHA。',
-  changed_configuration:
-    '配置显示 changed 时遵循宿主提示的下一条消息重启边界，不自动发送消息触发重启，也不重放原请求。',
-  unsupported_host:
-    '没有可确认的宿主重连入口时，保留原会话和任务并报告版本滞留，不用换聊、重绑、重启或结束客户端绕过。',
+  version: '1.5.2',
 };
 
 const BOOT_STARTED_AT = new Date().toISOString();
@@ -88,7 +76,7 @@ export const TOOLS = [
   {
     name: 'team_status',
     description:
-      'Inspect live project status, role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
+      'Inspect live project status, mcp_runtime (update_state, active_source_sha256 and tools_sha256 for checking the current connection), role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -665,7 +653,7 @@ function makeRpcError(id, code, message, data) {
   return { jsonrpc: '2.0', id: id ?? null, error: err };
 }
 
-export async function handleJsonRpcMessage(msg, env = process.env, runtime = null) {
+export async function handleJsonRpcMessage(msg, env = process.env, runtime = null, activation = null) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return makeRpcError(msg?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 Request');
   }
@@ -728,13 +716,8 @@ export async function handleJsonRpcMessage(msg, env = process.env, runtime = nul
                   version: SERVER_INFO.version,
                   governance_checks: true,
                   pid: process.pid,
-                  connection: runtime ? 'managed' : 'static',
-                  ...runtime,
-                  recovery_guidance: MCP_RECOVERY_GUIDANCE,
-                  tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
-                  stale_on_disk: Boolean(runtime?.retained),
-                  ...(runtime?.retained && { upgrade_notice: '更新未就绪，保留上次成功加载的版本。' }),
+                  ...runtimeStatus(runtime, activation, toolsFor(env)),
                 },
               }
             : result;

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installationStatus, recovery } from '../mcp/recovery.js';
 import { activationFor } from '../mcp/runtime-loader.js';
 import { canonicalChatId } from './context-monitor.js';
 import { EFFORT_LEVELS, FALLBACK_MODELS_BY_AGENT, listTemplates } from './templates.js';
@@ -760,9 +761,9 @@ export function resolveEffectiveMcpServerPath(srcRoot = PACKAGE_SRC_ROOT, env = 
  * Returns the modification timestamp (ms) of the effective `src/mcp/server.js` entrypoint
  * (resolved via `orca-plugin.json` so plugin-copy reinstalls don't forge a newer mtime).
  */
-export function getLatestMcpSourceMtimeMs(srcRoot = PACKAGE_SRC_ROOT) {
+export function getLatestMcpSourceMtimeMs(srcRoot = PACKAGE_SRC_ROOT, env = process.env) {
   try {
-    const target = resolveEffectiveMcpServerPath(srcRoot);
+    const target = resolveEffectiveMcpServerPath(srcRoot, env);
     const st = fs.statSync(target);
     return st.mtimeMs || 0;
   } catch {
@@ -795,18 +796,20 @@ export function isTeamHubMcpProcessCommand(command) {
 }
 
 /**
- * Inspects live `team-hub/src/mcp/server.js` OS processes and flags any process started
- * BEFORE `latestSourceMtimeMs` as stale (running an outdated tool schema in memory).
+ * Process ages remain advisory for older panels. Only a response on the
+ * actual connection identifies the active handler and its tool definitions.
  */
 export async function inspectRunningMcpProcesses({
   srcRoot = PACKAGE_SRC_ROOT,
   env = process.env,
 } = {}) {
-  const latestSourceMs = getLatestMcpSourceMtimeMs(srcRoot);
+  const latestSourceMs = getLatestMcpSourceMtimeMs(srcRoot, env);
+  const details = { installation: installationStatus(env), recovery, age_is_advisory: true };
   const processes = [];
 
   if (process.platform === 'win32') {
     return {
+      ...details,
       latest_source_mtime: latestSourceMs ? new Date(latestSourceMs).toISOString() : null,
       processes: [],
       stale_processes: [],
@@ -854,7 +857,7 @@ export async function inspectRunningMcpProcesses({
         pid,
         started_at: Number.isNaN(startedMs) ? startedStr : new Date(startedMs).toISOString(),
         started_ms: Number.isNaN(startedMs) ? null : startedMs,
-        command,
+        loaded_version: 'unverified',
         stale: isStale,
       });
     }
@@ -864,6 +867,7 @@ export async function inspectRunningMcpProcesses({
 
   const stale = processes.filter((p) => p.stale);
   return {
+    ...details,
     latest_source_mtime: latestSourceMs ? new Date(latestSourceMs).toISOString() : null,
     processes,
     stale_processes: stale,

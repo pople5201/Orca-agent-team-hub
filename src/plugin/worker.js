@@ -1236,7 +1236,7 @@ export async function deliverCoalescedBundleForRole(
     if (!route && drift.drifted) {
       await notifyHumanOnce(orca, `gov-drift:${projectId}:${role}:${boundSessionId}`, {
         title: `Team-Hub · ${projectName || projectId}（配置/MCP 已更新）`,
-        body: `【${label}】主会话 #${shortSid(boundSessionId)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
+        body: `【${label}】主会话 #${shortSid(boundSessionId)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请在原聊天核实 team_status 的运行版本，恢复方法见面板。' : '可在原对话中切换，无需重新绑定。'}`,
         cooldownMs: 5 * 60_000,
       });
     }
@@ -2044,7 +2044,7 @@ async function monitorGovernanceDriftAndContext(orca) {
               `gov-periodic-drift:${p.project_id}:${m.role}:${m.orca_chat_session_id}:${latestMcpMtimeMs}`,
               {
                 title: `Team-Hub · ${p.name}（${m.label || m.role} 预设或 MCP 更新）`,
-                body: `【${m.label || m.role}】主会话 #${shortSid(m.orca_chat_session_id)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
+                body: `【${m.label || m.role}】主会话 #${shortSid(m.orca_chat_session_id)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请在原聊天核实 team_status 的运行版本，恢复方法见面板。' : '可在原对话中切换，无需重新绑定。'}`,
                 cooldownMs: 15 * 60_000,
               }
             );

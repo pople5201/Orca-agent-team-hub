@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { lab, modes, packet, roundTrip } from './mcp-lab.mjs';
+import { digest, lab, modes, packet, roundTrip } from './mcp-lab.mjs';
 import { activationFor } from '../src/mcp/runtime-loader.js';
 
 const server = root => path.join(root,'src/mcp/server.js');
@@ -27,9 +27,11 @@ for (const mode of modes) {
       boot(b);
       const current = await status(5);
       assert.equal(current.runtime_generation,2);
+      assert.equal(current.update_state,'current');
       assert.equal(current.active_source_sha256,activationFor(b).digest);
       const toolsB = await list(6);
       assert.notDeepEqual(toolsB,original);
+      assert.equal(current.tools_sha256,digest(toolsB));
       const moved = a + '-retired';
       let id = 7;
       for (const retired of [false,true]) {
@@ -48,6 +50,7 @@ for (const mode of modes) {
           assert.equal(retained.runtime_generation,2);
           assert.equal(retained.thread_id,current.thread_id);
           assert.equal(retained.active_source_sha256,current.active_source_sha256);
+          assert.equal(retained.update_state,'unverified');
           assert.ok(retained.retained);
           assert.deepEqual(await list(id++),toolsB);
           if (fs.lstatSync(entry,{throwIfNoEntry:false})?.isSymbolicLink()) {
@@ -132,6 +135,7 @@ for (const mode of modes) {
       const duration = Date.now() - start;
       assert.ok(duration >= 1400 && duration < 4000);
       assert.equal(kept.thread_id,old.thread_id);
+      assert.equal(kept.update_state,'retained');
       const size = fs.statSync(marker).size;
       assert.ok(size > 0);
       rpc(packet(undefined,'notifications/initialized'));
@@ -150,7 +154,11 @@ for (const mode of modes) {
   test(mode + ' finishes in-flight work once, then handles the queued requests and a legal rollback', () =>
     lab(mode, async f => {
       change(server(f.b),'Inspect live project status','Read live project status');
-      await roundTrip(f);
+      await roundTrip(f, ({written, after, restored}) => {
+        assert.equal(written.update_state,'pending');
+        assert.equal(after.update_state,'current');
+        assert.equal(restored.update_state,'current');
+      });
       assert.equal(f.changes.length,2);
     }));
 }
@@ -251,7 +259,7 @@ test('unverified local modules and superseded candidates cannot enter service', 
     const marker = path.join(f.root,'escaped');
     const rogue = path.join(f.root,'other.mjs');
     fs.writeFileSync(rogue,"import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(marker) + ", 'ran');");
-    fs.appendFileSync(server(f.b),"\nimport '../../" + "../other.mjs';\n");
+    fs.appendFileSync(server(f.b),"\nimport '../../../other.mjs';\n");
     f.boot(f.b);
     assert.equal((await f.status(3)).thread_id,old.thread_id);
     assert.ok(!fs.existsSync(marker));
@@ -269,3 +277,30 @@ test('unverified local modules and superseded candidates cannot enter service', 
     assert.equal((await during).thread_id,old.thread_id);
     assert.equal((await f.status(5)).runtime_generation,1);
   }));
+
+test('the panel explains recovery for disconnected, changed, static and unsupported chats without controlling them', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { recovery, installationStatus } = await import('../src/mcp/recovery.js');
+  const html = fs.readFileSync(new URL('../src/plugin/panel.html',import.meta.url),'utf8');
+  const source = html.slice(html.indexOf('function renderMcpBanner()'),html.indexOf('function renderDeleteProjectConfirm()'));
+  const box = { querySelector:() => null };
+  const ui = { mcpStatus:{ recovery, stale_count:0, installation:null } };
+  const render = runInNewContext(source + '\nrenderMcpBanner', {
+    ui, document:{ getElementById:() => box }, esc:String,
+  });
+  render();
+  assert.equal(box.hidden,false);
+  assert.match(box.innerHTML,/暂无法核验/);
+  assert.match(box.innerHTML,/\/mcp.*MCP servers.*failed.*changed.*Reconnect.*Codex.*全部/);
+  assert.match(box.innerHTML,/静态连接.*正常.*旧版/);
+  assert.match(box.innerHTML,/下一条消息重启.*不要自动发消息/);
+  assert.match(box.innerHTML,/没有按钮.*保留原会话/);
+  assert.match(box.innerHTML,/结果不明时不要重放/);
+  assert.doesNotMatch(source,/plugin.request|restartMcpBtn|onclick/);
+  await lab('direct', async f => {
+    ui.mcpStatus.installation = installationStatus({TEAM_HUB_HOME:f.home});
+    render();
+    assert.ok(box.innerHTML.includes(activationFor(f.a).digest.slice(0,12)));
+    assert.equal(f.received.length,0);
+  });
+});
