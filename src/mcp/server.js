@@ -739,6 +739,10 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   pid: process.pid,
                   host_pid: Number(process.env.TEAM_HUB_RUNTIME_HOST_PID || process.pid),
                   runtime_generation: Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0),
+                  runtime_switch_count: Math.max(
+                    0,
+                    Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0) - 1
+                  ),
                   active_source_sha256: process.env.TEAM_HUB_RUNTIME_SOURCE_SHA256 || null,
                   active_package_version: process.env.TEAM_HUB_RUNTIME_PACKAGE_VERSION || null,
                   recovery_guidance: MCP_RECOVERY_GUIDANCE,

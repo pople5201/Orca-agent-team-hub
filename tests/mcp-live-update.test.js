@@ -163,6 +163,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     const beforeRuntime = await runtimeMetadata(client, direct ? 11 : 3, probeWorktree);
     assert.equal(beforeRuntime.host_pid > 0, true);
     assert.equal(beforeRuntime.runtime_generation, 1);
+    assert.equal(beforeRuntime.runtime_switch_count, 0);
     assert.match(beforeRuntime.active_source_sha256, /^[0-9a-f]{64}$/);
     assert.equal(beforeRuntime.active_package_version, '1.1.0');
     assert.match(beforeRuntime.recovery_guidance.safe_boundary, /下一次安全调用/);
@@ -182,6 +183,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     const afterRuntime = await runtimeMetadata(client, direct ? 13 : 5, probeWorktree);
     assert.equal(afterRuntime.host_pid, beforeRuntime.host_pid);
     assert.equal(afterRuntime.runtime_generation, 2);
+    assert.equal(afterRuntime.runtime_switch_count, 1);
     assert.notEqual(afterRuntime.pid, beforeRuntime.pid);
 
     const governancePath = path.join(packageRoot, 'src', 'core', 'governance.js');
@@ -190,6 +192,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     const dependencyRuntime = await runtimeMetadata(client, direct ? 14 : 6, probeWorktree);
     assert.equal(dependencyRuntime.host_pid, beforeRuntime.host_pid);
     assert.equal(dependencyRuntime.runtime_generation, 3);
+    assert.equal(dependencyRuntime.runtime_switch_count, 2);
     assert.notEqual(dependencyRuntime.pid, afterRuntime.pid);
 
     fs.writeFileSync(serverPath, 'export default ;\n', 'utf8');
@@ -197,6 +200,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     assert.deepEqual(retainedTools, afterTools);
     const retainedRuntime = await runtimeMetadata(client, direct ? 16 : 8, probeWorktree);
     assert.equal(retainedRuntime.runtime_generation, 3);
+    assert.equal(retainedRuntime.runtime_switch_count, 2);
     assert.equal(retainedRuntime.host_pid, beforeRuntime.host_pid);
     assert.equal(retainedRuntime.recovery_guidance.unsupported_host.length > 0, true);
 
@@ -210,6 +214,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     assert.deepEqual(retainedAfterProbeTimeout, afterTools);
     const runtimeAfterProbeTimeout = await runtimeMetadata(client, direct ? 18 : 10, probeWorktree);
     assert.equal(runtimeAfterProbeTimeout.runtime_generation, 3);
+    assert.equal(runtimeAfterProbeTimeout.runtime_switch_count, 2);
 
     copyPackage(PROJECT_ROOT, nextPackageRoot);
     ensurePlugAndPlayBootstrap({ pluginRoot: nextPackageRoot, env: { TEAM_HUB_HOME: hubHome } });
@@ -217,6 +222,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     fs.renameSync(packageRoot, movedPackage);
     const movedRuntime = await runtimeMetadata(client, direct ? 19 : 11, probeWorktree);
     assert.equal(movedRuntime.runtime_generation, 4);
+    assert.equal(movedRuntime.runtime_switch_count, 3);
     assert.equal(movedRuntime.host_pid, beforeRuntime.host_pid);
 
     await client.close();
