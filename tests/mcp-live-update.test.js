@@ -96,7 +96,7 @@ async function initialize(client) {
     },
   });
   assert.equal(response.result.serverInfo.name, 'team-hub');
-  assert.equal(response.result.serverInfo.version, '1.5.0');
+  assert.equal(response.result.serverInfo.version, '1.5.1');
   client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
 }
 
@@ -151,6 +151,9 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     const beforeRuntime = await runtimeMetadata(client, direct ? 11 : 3, probeWorktree);
     assert.equal(beforeRuntime.host_pid > 0, true);
     assert.equal(beforeRuntime.runtime_generation, 1);
+    assert.match(beforeRuntime.active_source_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(beforeRuntime.active_package_version, '1.1.0');
+    assert.match(beforeRuntime.recovery_guidance.safe_boundary, /下一次安全调用/);
 
     const serverPath = path.join(packageRoot, 'src', 'mcp', 'server.js');
     const originalServer = fs.readFileSync(serverPath, 'utf8');
@@ -183,6 +186,7 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     const retainedRuntime = await runtimeMetadata(client, direct ? 16 : 8, probeWorktree);
     assert.equal(retainedRuntime.runtime_generation, 3);
     assert.equal(retainedRuntime.host_pid, beforeRuntime.host_pid);
+    assert.equal(retainedRuntime.recovery_guidance.unsupported_host.length > 0, true);
 
     fs.writeFileSync(serverPath, originalServer, 'utf8');
     fs.writeFileSync(governancePath, originalGovernance, 'utf8');

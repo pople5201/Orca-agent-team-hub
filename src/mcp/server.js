@@ -32,7 +32,20 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.5.0',
+  version: '1.5.1',
+};
+
+const MCP_RECOVERY_GUIDANCE = {
+  safe_boundary:
+    '保留当前主 stdio。当前请求按已加载版本完成，下一次安全调用才会切换到新的合法激活版本。',
+  old_static_connection:
+    '旧静态连接可能继续返回旧工具定义。不要通过重启进程、换聊或重绑来伪造热切换，按宿主支持的 MCP 重连入口处理。',
+  disconnected_connection:
+    '先核对上一笔请求是否已落账，结果不明时不要重放。由宿主支持的同会话重连入口重新握手，再核对角色、原任务、工具表和活动 SHA。',
+  changed_configuration:
+    '配置显示 changed 时遵循宿主提示的下一条消息重启边界，不自动发送消息触发重启，也不重放原请求。',
+  unsupported_host:
+    '没有可确认的宿主重连入口时，保留原会话和任务并报告版本滞留，不用换聊、重绑、重启或结束客户端绕过。',
 };
 
 const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
@@ -726,6 +739,9 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   pid: process.pid,
                   host_pid: Number(process.env.TEAM_HUB_RUNTIME_HOST_PID || process.pid),
                   runtime_generation: Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0),
+                  active_source_sha256: process.env.TEAM_HUB_RUNTIME_SOURCE_SHA256 || null,
+                  active_package_version: process.env.TEAM_HUB_RUNTIME_PACKAGE_VERSION || null,
+                  recovery_guidance: MCP_RECOVERY_GUIDANCE,
                   tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
                   stale_on_disk: isStaleOnDisk,

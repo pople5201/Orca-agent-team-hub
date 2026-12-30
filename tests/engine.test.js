@@ -1211,7 +1211,7 @@ describe('7. Real Stdio MCP subprocess & Local HTTP Web Board integration', () =
     const statusPayload = JSON.parse(responses[2].result.content[0].text);
     assert.equal(responses[2].result.isError, false);
     assert.equal(statusPayload.identity.role, 'lead');
-    assert.equal(statusPayload.mcp_runtime.version, '1.5.0');
+    assert.equal(statusPayload.mcp_runtime.version, '1.5.1');
     assert.equal(statusPayload.mcp_runtime.tool_count, 11);
     assert.equal(statusPayload.mcp_runtime.stale_on_disk, false);
 
