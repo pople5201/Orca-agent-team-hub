@@ -18,7 +18,7 @@ import { handleJsonRpcMessage } from '../src/mcp/server.js';
 import { maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
 
 const web = 'https://gemini.google.com/u/0/app/dedicated';
-async function fixture(t, template = 'market_ops') {
+async function fixture(t, template = 'market_ops', layout = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'model-test-'));
   const repo = path.join(base, 'app');
   const env = { TEAM_HUB_HOME: path.join(base, 'hub'), ORCA_USER_DATA_PATH: base, PATH: process.env.PATH };
@@ -59,21 +59,49 @@ async function fixture(t, template = 'market_ops') {
   }
   const cli = path.join(base, 'fake.cjs');
   const log = path.join(base, 'sent');
+  const layoutFile = path.join(base, 'layout.json');
+  fs.writeFileSync(layoutFile, JSON.stringify({
+    visibleAfterLaunch: false, failures: 0, parents: {}, writes: [], lists: 0, ...layout,
+  }));
+  const readLayout = () => JSON.parse(fs.readFileSync(layoutFile, 'utf8'));
   fs.writeFileSync(cli, `#!/usr/bin/env node
 const fs = require('node:fs'), a = process.argv.slice(2);
+const path = require('node:path');
+const dir = path.dirname(${JSON.stringify(wt.pm)});
+const file = ${JSON.stringify(layoutFile)};
+const state = JSON.parse(fs.readFileSync(file));
+const save = () => fs.writeFileSync(file, JSON.stringify(state));
+const row = id => ({id, path:path.join(dir, id), parentWorktreeId:state.parents[id] ?? null});
 if (a[0] === 'skill') {
   process.stdout.write('[ego-browser:skill] end of guide');
 } else if (a[0] === 'nodejs') {
   process.stdin.resume();
   process.stdin.on('end', () => process.stdout.write('__TEAM_HUB_EGO_JSON__'+JSON.stringify({sent:false,reason:'confirmed_chat_missing'})));
 } else if (a[0] === 'worktree' && a[1] === 'list') {
-  const path = require('node:path');
-  const base = path.dirname(${JSON.stringify(wt.pm)});
-  const worktrees = ['pm','retro'].map(id => ({id,path:path.join(base,id)}));
+  state.lists++;
+  save();
+  const worktrees = fs.readdirSync(dir)
+    .filter(id => !state.visibleAfterLaunch || state.launched || id === 'pm')
+    .map(row);
   process.stdout.write(JSON.stringify({ok:true,result:{worktrees}}));
-} else if (a[0] === 'worktree' && a[1] === 'set') {
+} else if (a[0] === 'worktree' && a[1] === 'set' && a.includes('--parent-worktree')) {
+  const role = a[a.indexOf('--worktree')+1].slice(3);
+  const parent = a[a.indexOf('--parent-worktree')+1].slice(3);
+  state.writes.push([role,parent]);
+  if (state.failures > 0) {
+    state.failures--;
+    save();
+    process.stdout.write(JSON.stringify({ok:false,error:{message:'parent unavailable'}}));
+  } else {
+    state.parents[role] = parent;
+    save();
+    process.stdout.write(JSON.stringify({ok:true,result:{worktree:row(role)}}));
+  }
+} else if (a[0] === 'worktree' && a.includes('--display-name')) {
   process.stdout.write(JSON.stringify({ok:true,result:{}}));
 } else if (a[0] === 'agent' && a[1] === 'launch') {
+  state.launched = true;
+  save();
   fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(['launch',a[a.indexOf('--prompt')+1]])+'\\n');
   process.stdout.write(JSON.stringify({ok:true,result:{sessionId:'R'}}));
 } else if (a[0] === 'agent' && a[1] === 'list') {
@@ -86,11 +114,15 @@ if (a[0] === 'skill') {
   env.ORCA_CLI_COMMAND = cli;
   env.EGO_BROWSER_COMMAND = cli;
   Object.assign(process.env, env);
+  const logs = [];
   const tick = () => maybeAutoWakeOnNewEvents({ host: { has: () => false },
-    panels: { post() {} }, log(s) { if (/error|failed/.test(s)) throw new Error(s); } }, { autoWakeOnHandoff: true });
+    panels: { post() {} }, log(s) {
+      logs.push(s);
+      if (/error|failed/.test(s) && !s.startsWith('[worktree-layout]')) throw new Error(s);
+    } }, { autoWakeOnHandoff: true });
   const sent = () => fs.existsSync(log) ? fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse) : [];
   await updateMemberProfile({ projectId, env, role: 'lead', webChatUrl: web });
-  return { env, db, orca, projectId, wt, call, epic, create, sent, tick };
+  return { env, db, orca, projectId, wt, call, epic, create, sent, tick, readLayout, logs };
 }
 
 test('A, B and the Web Lead own separate routes without rebinding or leaking across projects', async t => {
@@ -370,7 +402,8 @@ test('web MCP offers and permits Lead tools only, PM can answer a task handoff b
 });
 
 test('retro opens once at task five, then the same chat receives the next five', async t => {
-  const { db, call, epic, create, tick, sent, orca } = await fixture(t);
+  const { db, call, epic, create, tick, sent, orca, readLayout } =
+    await fixture(t, 'market_ops', { visibleAfterLaunch: true });
   const a=await epic('A');
   for (let n=1;n<=10;n++) {
     const {id:taskId}=await create(a);
@@ -392,6 +425,7 @@ test('retro opens once at task five, then the same chat receives the next five',
   await tick();
   const messages = sent().filter(([,body])=>body.includes('独立复盘批次'));
   assert.deepEqual(messages.map(([id])=>id),['launch','orca_session_id:R']);
+  assert.deepEqual(readLayout().writes, [['retro','pm']]);
   assert.equal(listQueuedDeliveries(db,'retro').length,0);
 });
 
@@ -515,11 +549,60 @@ test('the lean team only adds the requested specialist after approval, then reus
   await tick();
   assert.equal(profile().worktree_path,added.worktree_path);
   assert.equal(sent().filter(([target])=>target==='launch').length,1);
+  assert.deepEqual(f.readLayout().writes, [['pricing','pm']]);
   for(const role of ['lead','pm','agy_seo','unknown','market_research','ui_design']){
     assert.equal(await ensureOnDemandMember(projectId,role,{env}),false);
   }
   assert.equal(db.prepare('SELECT COUNT(*) n FROM member_profiles').get().n,4);
   assert.equal(SPECIALISTS.includes('ops_release'),false);
+});
+
+test('late Orca discovery and a transient parent failure recover without launching twice', async t => {
+  const f = await fixture(t, 'core_team', { visibleAfterLaunch: true, failures: 1 });
+  const epicId = await f.epic('A');
+  await f.tick();
+  const task = { assigneeRole: 'qa_review', title: 'Verify worktree grouping' };
+  await f.create(epicId, task);
+  await f.tick();
+  const created = f.readLayout();
+  assert.equal(created.parents.qa_review, 'pm');
+  assert.deepEqual(created.writes, [['qa_review', 'pm'], ['qa_review', 'pm']]);
+  assert.ok(f.logs.some(line => line.includes('qa_review') && line.includes('skipped')));
+  assert.ok(f.logs.some(line => line.includes('qa_review') && line.includes('parent unavailable')));
+  await f.create(epicId, task);
+  await f.tick();
+  assert.deepEqual(f.readLayout().writes, created.writes);
+  assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
+  assert.equal(f.sent().filter(([target]) => target === 'orca_session_id:R').length, 1);
+  assert.equal(listQueuedDeliveries(f.db, 'qa_review').length, 0);
+});
+
+test('a persistent layout error is reported and bounded independently of delivery', async t => {
+  const f = await fixture(t, 'core_team', { failures: 100 });
+  const epicId = await f.epic('A');
+  await f.tick();
+  await f.create(epicId, { assigneeRole: 'architecture_review', title: 'Review dispatch' });
+  await f.tick();
+  const attempts = f.readLayout().writes.length;
+  assert.ok(attempts > 1 && attempts <= 4);
+  assert.ok(f.logs.some(line => line.includes('architecture_review') && line.includes('exhausted')));
+  await f.tick();
+  assert.equal(f.readLayout().writes.length, attempts);
+  assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
+  assert.equal(listQueuedDeliveries(f.db, 'architecture_review').length, 0);
+});
+
+test('flat layout stays flat even when the new member appears only after launch', async t => {
+  const f = await fixture(t, 'core_team', { visibleAfterLaunch: true });
+  f.db.prepare("INSERT OR REPLACE INTO meta (key,value,updated_at) VALUES ('worktree_layout','flat',?)")
+    .run(new Date().toISOString());
+  const epicId = await f.epic('A');
+  await f.tick();
+  await f.create(epicId, { assigneeRole: 'ui_design', title: 'Check panel empty states' });
+  await f.tick();
+  assert.deepEqual(f.readLayout().writes, []);
+  assert.ok(f.readLayout().lists >= 2);
+  assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
 });
 
 test('removed roles, unready dependencies and paused dispatch cannot create worktrees',async t=>{

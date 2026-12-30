@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   discoverRuntimeCatalog,
   ensurePlugAndPlayBootstrap,
@@ -1532,11 +1533,18 @@ async function drainPendingDeliveries(orca, { projectId = null, targetRole = nul
           const eligible = pruned.kept_rows.filter(r => r.last_error !== 'receipt_unknown' &&
             (auto || !r.dedup_key?.startsWith('handoff:')));
           if (!eligible.length || (role === 'retro' && !auto)) continue;
+          let retryLayout = false;
           if (role === 'retro' || specialist) {
-            const exists = entry.db.prepare('SELECT role FROM member_profiles WHERE role=?').get(role);
-            if (!exists) {
-              if (!auto || !await ensureOnDemandMember(p.project_id,role)) continue;
-              await applyLayoutAfterProvision(orca,p.project_id,[role]);
+            const member = entry.db.prepare(
+              'SELECT enabled, manual_only, on_demand, orca_chat_session_id FROM member_profiles WHERE role = ?'
+            ).get(role);
+            if (!member) {
+              if (!auto || !await ensureOnDemandMember(p.project_id, role)) continue;
+              const initial = await applyLayoutAfterProvision(orca, p.project_id, [role], { beforeLaunch: true });
+              retryLayout = layoutIncomplete(initial);
+            } else if (auto && member.enabled && !member.manual_only && member.on_demand && !member.orca_chat_session_id) {
+              // A previous worker may have stopped between Git provisioning and launch.
+              retryLayout = true;
             }
           }
           for (const rows of groupDeliveries(eligible)) {
@@ -1573,6 +1581,9 @@ async function drainPendingDeliveries(orca, { projectId = null, targetRole = nul
               });
             }
           }
+          // Launch can make a Git worktree visible to Orca. Retry only layout,
+          // outside the send loop, so even an uncertain receipt is never replayed.
+          if (retryLayout) await applyLayoutAfterProvision(orca, p.project_id, [role]);
         }
       } catch (err) {
         orca.log(`drainPendingDeliveries error (${p.project_id}): ${err.message}`);
@@ -2338,13 +2349,33 @@ function wrapWorkerError(err) {
   return wrapped;
 }
 
-async function applyLayoutAfterProvision(orca, projectId, roles = null) {
-  try {
-    return await applyProjectWorktreeLayout(projectId, { roles });
-  } catch (err) {
-    orca.log(`worktree layout for ${projectId} failed: ${err.message}`);
-    return { error: err.message };
+function layoutIncomplete(result) {
+  return !result || 'error' in result || result.skipped.length > 0 || result.failed.length > 0;
+}
+
+async function applyLayoutAfterProvision(orca, projectId, roles = null, { beforeLaunch = false } = {}) {
+  const context = `[worktree-layout] ${projectId} ${roles?.join(',') || 'team'}`;
+  // Do not hold a delivery waiting for a workspace that launch itself may register.
+  const waits = beforeLaunch ? [0] : [0, 200, 800];
+  const deadline = Date.now() + 2500;
+  let result;
+  for (const wait of waits) {
+    if (wait && Date.now() + wait > deadline) break;
+    if (wait) await delay(wait);
+    try {
+      // Re-read the setting and bindings on each attempt, including a switch to flat.
+      result = await applyProjectWorktreeLayout(projectId, { roles });
+    } catch (err) {
+      result = { error: err.message || String(err) };
+    }
+    if (!layoutIncomplete(result)) {
+      orca.log(`${context} ${result.layout} changed=${result.changed} unchanged=${result.unchanged}`);
+      return result;
+    }
+    orca.log(`${context} ${JSON.stringify(result)}`);
   }
+  if (!beforeLaunch) orca.log(`${context} retries exhausted`);
+  return result;
 }
 
 export default async function activate(orca) {
@@ -2626,7 +2657,6 @@ export default async function activate(orca) {
             template_id: tpl.id,
             mode: 'orca_native',
             members,
-            worktree_layout: await applyLayoutAfterProvision(orca, projectId),
           };
         } else {
           result = await provisionGitTeamProject({
@@ -2642,6 +2672,7 @@ export default async function activate(orca) {
           });
         }
 
+        result.worktree_layout = await applyLayoutAfterProvision(orca, result.project_id);
         await refreshStatusBar(orca);
         orca.panels.post('team-hub.updated', {
           reason: 'provision_project',
@@ -2691,10 +2722,6 @@ export default async function activate(orca) {
             orcaProjectId: matchedOrca.id,
             ...commonOpts,
           });
-          const boundRole = result.member.role;
-          result.worktree_layout = await applyLayoutAfterProvision(
-            orca, projectId, boundRole === 'pm' ? null : [boundRole]
-          );
         } else {
           result = await addGitMemberToProject({
             projectId,
@@ -2703,6 +2730,10 @@ export default async function activate(orca) {
           });
         }
 
+        const boundRole = result.member.role;
+        result.worktree_layout = await applyLayoutAfterProvision(
+          orca, projectId, boundRole === 'pm' ? null : [boundRole]
+        );
         await refreshStatusBar(orca);
         orca.panels.post('team-hub.updated', {
           reason: 'add_member',
