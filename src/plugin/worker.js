@@ -67,6 +67,13 @@ import {
 } from '../core/engine.js';
 import { getRoleMeta, normalizeRole } from '../core/identity.js';
 import {
+  gitWorktreesBase,
+  localGitProjects,
+  selectedGitProject,
+  verifyRegisteredRoot,
+  verifyRoleWorktree,
+} from '../core/local-git-projects.js';
+import {
   addGitMemberToProject,
   bindPrimaryChatSession,
   bindWorktreeToRole,
@@ -263,31 +270,40 @@ async function ensureEmbeddedWebBoard(settings) {
   return server;
 }
 
-async function listOrcaLocalGitProjects(orca) {
-  if (!orca.host.has('project.list')) return [];
+async function listOrcaLocalGitProjects(orca, { required = false } = {}) {
+  if (!orca.host.has('project.list')) {
+    if (required) throw new Error('无法重新核实 Orca 项目登记。');
+    return [];
+  }
   try {
     const res = await orca.host.call('project.list', {});
-    const reg = readRegistry();
-    const regByRepo = new Map(
-      Object.values(reg.projects || {}).map((p) => [canonPath(p.repo_root), p])
-    );
-    return (res?.projects || [])
-      .filter((p) => p.kind === 'git' && (!p.hostId || p.hostId === 'local'))
-      .map((p) => {
-        const matched = regByRepo.get(canonPath(p.path)) || null;
-        return {
-          id: p.id,
-          name: p.name,
-          path: p.path,
-          hostId: p.hostId || 'local',
-          team_project_id: matched?.project_id || null,
-          initialized: Boolean(matched),
-        };
-      });
+    if (!Array.isArray(res?.projects) || res.truncated) throw new Error('Orca 未返回完整项目列表。');
+    return localGitProjects(res.projects, readRegistry());
   } catch (err) {
+    if (required) throw err;
     orca.log(`project.list failed: ${err.message}`);
     return [];
   }
+}
+
+async function selectedProject(orca, id, key) {
+  const projects = await listOrcaLocalGitProjects(orca, { required: true });
+  return selectedGitProject(projects, id, key);
+}
+
+async function memberProject(orca, projectId, project) {
+  const root = verifyRegisteredRoot(project, projectId);
+  const entry = await getProjectDbById(projectId);
+  if (!entry) throw new Error('未找到团队账本。');
+  const saved = entry.db.prepare("SELECT value FROM meta WHERE key='orca_folder_selection'").get();
+  const projects = await listOrcaLocalGitProjects(orca, { required: Boolean(saved) || orca.host.has('project.list') });
+  if (saved) {
+    const { id, selectionKey } = JSON.parse(saved.value);
+    const source = selectedGitProject(projects, id, selectionKey);
+    if (source.path !== root || source.team_project_id !== projectId) throw new Error('文件夹已与登记仓库脱离。');
+    return source;
+  }
+  return projects.find(p => p.path === root && p.team_project_id === projectId);
 }
 
 async function listOrcaWorkspaces(orca) {
@@ -536,7 +552,7 @@ async function applyChineseWorktreeDisplayName(orca, { workspaceId, worktreePath
 async function provisionRoleInOrcaProject(
   orca,
   {
-    orcaProjectId,
+    project,
     role,
     tier = null,
     label = null,
@@ -559,9 +575,14 @@ async function provisionRoleInOrcaProject(
   const displayName = String(label || getRoleMeta(normRole)?.label || normRole).trim();
   const targetName = `team-${normRole}`;
   let workspaces = await listOrcaWorkspaces(orca);
+  const current = await selectedProject(orca, project.id, project.selectionKey);
+  if (current.kind !== 'git') throw new Error('仅原生 Git 项目支持 Orca 建树。');
+  const orcaProjectId = current.id;
+  const targetRepoPath = current.path;
+  gitWorktreesBase(targetRepoPath);
 
   let ws = workspaces.find((w) => {
-    if (w.projectId !== orcaProjectId) return false;
+    if (w.projectId !== orcaProjectId || w.kind === 'folder' || (w.hostId && w.hostId !== 'local')) return false;
     if (w.name === targetName || w.name === normRole || w.name === displayName) return true;
     try {
       const rf = path.join(w.path, '.agent-role');
@@ -572,36 +593,9 @@ async function provisionRoleInOrcaProject(
   });
 
   if (!ws) {
-    let effectiveBaseBranch = baseBranch ? String(baseBranch).trim() : '';
-    let targetRepoPath = null;
-    let targetRepoName = orcaProjectId;
-    try {
-      const orcaProjects = await listOrcaLocalGitProjects(orca);
-      const projMeta = orcaProjects.find((p) => p.id === orcaProjectId) || null;
-      if (projMeta?.path) {
-        targetRepoPath = projMeta.path;
-        targetRepoName = projMeta.name || path.basename(projMeta.path);
-        const repoInfo = inspectGitRepoBaseRef(projMeta.path);
-        if (!repoInfo.has_commits) {
-          if (repoInfo.nested_git_repos.length > 0) {
-            const sub = repoInfo.nested_git_repos[0];
-            throw new Error(
-              `所选目录「${targetRepoName}」的外层 Git 尚无任何提交记录（No commits yet），无法直接创建工作区；检测到子目录「${sub.name}」（分支 ${sub.branch}）才是包含提交记录的真实 Git 仓库，请先在 Orca 中导入「${sub.path}」后再创建团队项目。`
-            );
-          }
-          throw new Error(
-            `Git 仓库「${targetRepoName}」尚无任何提交记录（No commits yet），Git 无法从空分支创建团队工作区。请先在该仓库执行一次初始提交后再试。`
-          );
-        }
-        if (!effectiveBaseBranch && repoInfo.base_branch && repoInfo.base_branch !== 'HEAD') {
-          effectiveBaseBranch = repoInfo.base_branch;
-        }
-      }
-    } catch (inspectErr) {
-      if (inspectErr?.message && /尚无任何提交记录/.test(inspectErr.message)) {
-        throw inspectErr;
-      }
-    }
+    const repoInfo = inspectGitRepoBaseRef(targetRepoPath);
+    if (!repoInfo.has_commits) throw new Error('Git 仓库已失效，请重新选择。');
+    const effectiveBaseBranch = baseBranch || repoInfo.base_branch;
 
     const createParams = {
       projectId: orcaProjectId,
@@ -620,12 +614,15 @@ async function provisionRoleInOrcaProject(
       );
     }
     workspaces = await listOrcaWorkspaces(orca);
-    ws = workspaces.find((w) => w.id === created.workspaceId);
+    ws = workspaces.find((w) => w.id === created.workspaceId && w.projectId === orcaProjectId &&
+      w.kind !== 'folder' && (!w.hostId || w.hostId === 'local'));
     if (!ws || !ws.path) {
       throw new Error(`Orca created workspace "${created.workspaceId}" but path could not be resolved.`);
     }
   }
 
+  gitWorktreesBase(targetRepoPath, path.dirname(ws.path));
+  verifyRoleWorktree(targetRepoPath, ws.path, normRole, { native: true });
   // Always display the Chinese role name in Orca's sidebar while keeping clean ASCII Git branch `team/<role>`
   await applyChineseWorktreeDisplayName(orca, {
     workspaceId: ws.id,
@@ -2628,14 +2625,17 @@ export default async function activate(orca) {
           throw new Error('请至少勾选 1 个有效角色。');
         }
 
+        const selected = input?.orcaProjectId
+          ? await selectedProject(orca, input.orcaProjectId, input.orcaSelectionKey)
+          : null;
         let result;
-        if (input?.orcaProjectId && orca.host.has('workspace.create')) {
+        if (selected?.kind === 'git' && orca.host.has('workspace.create')) {
           const members = [];
           let projectId = null;
           let projectName = null;
           for (const spec of roleSpecs) {
             const bound = await provisionRoleInOrcaProject(orca, {
-              orcaProjectId: input.orcaProjectId,
+              project: selected,
               role: spec.role,
               tier: spec.tier || null,
               label: spec.label || null,
@@ -2663,7 +2663,9 @@ export default async function activate(orca) {
           };
         } else {
           result = await provisionGitTeamProject({
-            repoPath: input?.repoPath,
+            repoPath: selected?.path || input?.repoPath,
+            folderSelection: selected?.kind === 'folder'
+              ? { id: selected.id, selectionKey: selected.selectionKey } : null,
             baseBranch,
             templateId: tpl.id,
             roles: roleSpecs,
@@ -2701,10 +2703,7 @@ export default async function activate(orca) {
         const proj = reg.projects?.[projectId];
         if (!proj) throw new Error(`Project "${projectId}" not found.`);
 
-        const orcaProjects = await listOrcaLocalGitProjects(orca);
-        const matchedOrca = orcaProjects.find(
-          (p) => canonPath(p.path) === canonPath(proj.repo_root)
-        );
+        const matchedOrca = await memberProject(orca, projectId, proj);
 
         const commonOpts = {
           role,
@@ -2720,9 +2719,9 @@ export default async function activate(orca) {
         };
 
         let result;
-        if (matchedOrca && orca.host.has('workspace.create')) {
+        if (matchedOrca?.kind === 'git' && orca.host.has('workspace.create')) {
           result = await provisionRoleInOrcaProject(orca, {
-            orcaProjectId: matchedOrca.id,
+            project: matchedOrca,
             ...commonOpts,
           });
         } else {
