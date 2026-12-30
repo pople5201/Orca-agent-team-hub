@@ -2,8 +2,9 @@
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
-import { getLatestMcpSourceMtimeMs } from '../core/catalog.js';
 import { closeAllDbs } from '../core/db.js';
+import { isMainThread } from 'node:worker_threads';
+import { runtimeStatus } from './recovery.js';
 import {
   TeamHubError,
   arbitrateTask,
@@ -31,10 +32,9 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.5.0',
+  version: '1.5.2',
 };
 
-const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
 const BOOT_STARTED_AT = new Date().toISOString();
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -76,7 +76,7 @@ export const TOOLS = [
   {
     name: 'team_status',
     description:
-      'Inspect live project status, role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
+      'Inspect live project status, mcp_runtime (update_state, active_source_sha256 and tools_sha256 for checking the current connection), role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -653,7 +653,7 @@ function makeRpcError(id, code, message, data) {
   return { jsonrpc: '2.0', id: id ?? null, error: err };
 }
 
-export async function handleJsonRpcMessage(msg, env = process.env) {
+export async function handleJsonRpcMessage(msg, env = process.env, runtime = null, activation = null) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return makeRpcError(msg?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 Request');
   }
@@ -662,12 +662,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
   const { id, method, params = {} } = msg;
 
   // Notifications must NOT produce a response
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
-    return null;
-  }
-  if (isNotification && method.startsWith('notifications/')) {
-    return null;
-  }
+  if (isNotification) return null;
 
   try {
     if (method === 'initialize') {
@@ -713,8 +708,6 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
       }
       try {
         const result = await dispatchTool(toolName, params?.arguments, env);
-        const currentMtimeMs = getLatestMcpSourceMtimeMs();
-        const isStaleOnDisk = BOOT_SOURCE_MTIME_MS > 0 && currentMtimeMs > BOOT_SOURCE_MTIME_MS + 1000;
         const output =
           result && typeof result === 'object' && !Array.isArray(result)
             ? {
@@ -723,15 +716,8 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   version: SERVER_INFO.version,
                   governance_checks: true,
                   pid: process.pid,
-                  tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
-                  stale_on_disk: isStaleOnDisk,
-                  ...(isStaleOnDisk
-                    ? {
-                        upgrade_notice:
-                          'Team-Hub MCP source was updated on disk since this process started. Reload MCP or open a fresh chat to activate newly added tools/fields.',
-                      }
-                    : {}),
+                  ...runtimeStatus(runtime, activation, toolsFor(env)),
                 },
               }
             : result;
@@ -808,21 +794,11 @@ export function startStdioServer() {
     }
   };
 
-  rl.on('close', () => {
-    chain.finally(() => {
-      shutdown();
-      process.exit(0);
-    });
-  });
+  rl.on('close', () => { chain.finally(shutdown); });
 
-  process.on('SIGINT', () => {
-    shutdown();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    shutdown();
-    process.exit(0);
-  });
+  const stop = () => { process.stdin.pause(); rl.close(); };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 
   console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
 }
@@ -830,6 +806,6 @@ export function startStdioServer() {
 // Run when executed directly as CLI / MCP entrypoint
 const isMain =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (isMainThread && isMain) {
   startStdioServer();
 }

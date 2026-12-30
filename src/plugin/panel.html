@@ -1097,35 +1097,18 @@
       function renderMcpBanner() {
         const box = document.getElementById('mcpBanner');
         const st = ui.mcpStatus;
-        if (!st || !st.stale_count) {
-          box.hidden = true;
-          box.innerHTML = '';
-          return;
-        }
-        const pids = (st.stale_processes || []).map(p => p.pid).join(', ');
-        box.hidden = false;
-        box.innerHTML =
-          '<div class="card alert">' +
-            '<strong>MCP 工具已更新（检测到 ' + esc(st.stale_count) + ' 个旧进程）</strong>' +
-            '<div class="muted">已打开的老对话仍连着旧版 MCP（PID: ' + esc(pids) + '），看不到新增工具或新字段。请重启旧进程，并重载/新开老对话以生效最新工具。</div>' +
-            '<div class="row">' +
-              '<button id="restartMcpBtn" class="danger sm">重启旧 MCP 进程</button>' +
-            '</div>' +
-          '</div>';
-        document.getElementById('restartMcpBtn').onclick = async () => {
-          const btn = document.getElementById('restartMcpBtn');
-          btn.disabled = true;
-          btn.textContent = '重启中…';
-          try {
-            const res = await orca.plugin.request('team-hub.restartStaleMcp', {});
-            showNotice('已停止 ' + (res.killed_pids?.length || 0) + ' 个旧版 MCP 进程，请重载或新开老对话以接入最新工具');
-            await loadAll();
-          } catch (err) {
-            showNotice('重启失败：' + (err?.message || String(err)), true);
-            btn.disabled = false;
-            btn.textContent = '重启旧 MCP 进程';
-          }
-        };
+        box.hidden = !st?.recovery;
+        if (box.hidden) return;
+        const wasOpen = box.querySelector('details')?.open;
+        const installed = st.installation;
+        const title = installed
+          ? 'MCP 激活包 ' + installed.source_sha256.slice(0, 12) + ' · 核对原聊天与恢复连接'
+          : 'MCP 激活包暂无法核验 · 查看恢复方法';
+        box.innerHTML = '<details class="card"' + (wasOpen ? ' open' : '') + '>' +
+          '<summary>' + esc(title) + '</summary>' +
+          '<p>这是本机入口的检查结果。请在原聊天用 team_status 核对实际加载的版本。</p>' +
+          Object.values(st.recovery).map(text => '<p class="muted">' + esc(text) + '</p>').join('') +
+          '</details>';
       }
 
       function renderDeleteProjectConfirm() {
@@ -1635,7 +1618,7 @@
                   (isGov ? '可直接在原对话里切换，无需重新绑定。' : '可以在原对话内切换。若仍未应用，下一次允许轮换时将按预设新建对话。') + '</div>'
                 : '') +
               (!isWebEgo && pInfo?.tab_open && drift.mcp_drifted
-                ? '<div class="muted">Team-Hub 工具有更新，请检查是否需要重载 MCP。</div>' : '');
+                ? '<div class="muted">MCP 文件时间有变化。请在原聊天核对 team_status 的实际版本。</div>' : '');
 
             // Inline transcript preview drawer for ANY open or closed session
             const hp = ui.historyPreview && ui.historyPreview.role === m.role ? ui.historyPreview : null;
