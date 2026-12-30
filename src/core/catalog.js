@@ -467,7 +467,7 @@ export function normalizeLiveChats(agents) {
   return [...byId.values()];
 }
 
-export async function listLiveOrcaAgentsViaCli({ env = process.env } = {}) {
+export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery = false } = {}) {
   const orcaBin = findOrcaBin();
   try {
     const { stdout } = await execFileAsync(orcaBin, ['agent', 'list', '--json'], {
@@ -475,9 +475,13 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env } = {}) {
       env: buildCleanOrchestrationEnv(env),
     });
     const parsed = JSON.parse(stdout.trim());
-    return normalizeLiveChats(parsed?.result?.agents);
+    const agents = parsed?.result?.agents;
+    // The panel wants one row per chat. Delivery must see conflicting panes
+    // and distinguish a failed read from a successful empty inventory.
+    if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) ? agents : null;
+    return normalizeLiveChats(agents);
   } catch {
-    return [];
+    return forDelivery ? null : [];
   }
 }
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalizePath } from './db.js';
 import {
-  canonicalChatId, findPrimaryLive, listOrcaWorkspaceSessionRecords,
+  canonicalChatId, findPrimaryLive, listOrcaWorkspaceSessionRecords, monitoringOnly,
   lookupOrcaSessionRecord, readOrcaChat, resolvePrimaryRuntime, sessionDeliveryHold,
 } from './context-monitor.js';
 import { isSupportedWebChatUrl, normalizeWebChatUrl } from './ego-web-bridge.js';
@@ -145,9 +145,80 @@ function matchesOpenChat(id, root, rec, live) {
   return rec.tab_open && rec.session_id === id && matches(root, rec.workspace_path);
 }
 
+// Do not collapse panes or match another chat by provider, model or focus.
+function panesFor(agents, id, record) {
+  const native = record?.adopted_native_id;
+  return agents.filter(a => a && (canonicalChatId(a.orcaSessionId) === id ||
+    canonicalChatId(a.sessionId) === id || (native && canonicalChatId(a.sessionId) === native)));
+}
+
+function sameMailbox(agent, record, workspaceId = record.workspace_id) {
+  const sid = canonicalChatId(agent.sessionId);
+  return (!agent.orcaSessionId || canonicalChatId(agent.orcaSessionId) === record.session_id) &&
+    (!sid || sid === record.session_id || sid === record.adopted_native_id) &&
+    (!agent.hostId || agent.hostId === 'local') &&
+    (!agent.worktreeId || agent.worktreeId === record.workspace_id) &&
+    (!agent.workspaceId || agent.workspaceId === workspaceId || agent.workspaceId === record.workspace_id) &&
+    (!agent.agent || !record.provider || agent.agent === record.provider);
+}
+
+// Discard observations spanning a whole event-watch interval. updatedAt
+// describes the last activity, not when the CLI answered the query.
+const OBSERVATION_LIMIT_MS = 2500;
+// The host may expose only an aggregate state for a provider-native ID.
+export function ownerDeliveryEvidence({ member, id, record, chats, live, workspaceId, worktreeId, started, now = Date.now() }) {
+  if (!record?.tab_open || record.session_id !== id || record.staged_target ||
+      !matches(member.worktree_path, record.workspace_path) || live.failed ||
+      worktreeId === false || (worktreeId && record.workspace_id !== worktreeId) || now < started || now - started > OBSERVATION_LIMIT_MS) return null;
+  const details = panesFor(chats, id, record);
+  const hosts = panesFor(live.agents, id, record);
+  if (details.length > 1 || hosts.length > 1) return null;
+  const [chat] = details, [host] = hosts;
+  const monitoring = monitoringOnly(chat);
+  if (member.role === 'pm' && live.agents.some(a => a !== host && a.state === 'working')) return null;
+
+  // Preserve the original headless, empty-inventory path for open idle tabs.
+  // A missing result from an available source must not look like that path.
+  if (!chat && (host || !live.unsupported || chats.length || workspaceId)) return null;
+  if (chat && (!sameMailbox(chat, record) || !['chat', 'structured'].includes(chat.kind) ||
+      (chat.state !== 'done' && chat.state !== 'idle' && !monitoring) ||
+      (chat.mainAgentState != null && chat.mainAgentState !== 'done'))) return null;
+  if (!host && (!live.unsupported || workspaceId)) return null;
+  if (host && (!sameMailbox(host, record, workspaceId) || host.kind === 'terminal' ||
+      host.state !== chat.state || (host.mainAgentState != null && host.mainAgentState !== 'done') ||
+      (host.workingMode != null && host.workingMode !== chat.workingMode))) return null;
+
+  const updated = chat?.updatedAt;
+  if (chat && worktreeId) {
+    const latest = Math.max(record.boundary_ms, record.created_at_ms, record.journal_activity_ms);
+    if (chat.kind !== 'chat' || chat.hostId !== 'local' || chat.worktreeId !== worktreeId ||
+        canonicalChatId(chat.orcaSessionId) !== id || !record.provider || chat.agent !== record.provider ||
+        !Number.isFinite(updated) || updated <= 0 || updated > now || !Number.isFinite(latest) || updated < latest) return null;
+  }
+  if (monitoring) {
+    if (!host || !worktreeId || !Number.isFinite(host.stateStartedAt) ||
+        host.stateStartedAt <= 0 || host.stateStartedAt > now) return null;
+    // Some hosts stamp the aggregate at read time. A real, earlier state
+    // boundary must not postdate the detailed observation.
+    if (host.stateStartedAt < live.queriedAt && host.stateStartedAt > updated) return null;
+  }
+  const turn = a => [a?.turnId, a?.mainAgentTurnId, a?.runId, a?.turnStartedAt];
+  if (turn(host).some((v, i) => v != null && turn(chat)[i] != null && v !== turn(chat)[i])) return null;
+  return {
+    monitoring,
+    identity: JSON.stringify([id, record.tab_id, record.workspace_id, record.adopted_native_id, updated,
+      record.journal_activity_ms, record.model, record.effort, record.created_at_ms,
+      record.provider, record.boundary_fence, record.boundary_ms, chat?.kind, chat?.state, chat?.workingMode,
+      chat?.mainAgentState, chat?.stateStartedAt, chat?.hostId, chat?.worktreeId, chat?.agent,
+      chat?.sessionId, chat?.windowId, chat?.paneId, host?.windowId, host?.paneId,
+      host?.rawSessionId, host?.state, host?.workingMode, host?.mainAgentState,
+      host?.stateStartedAt < live.queriedAt ? host.stateStartedAt : null, turn(chat), turn(host)]),
+  };
+}
+
 // Inspect one exact chat at a time. Transient ambiguity is never permission
 // to send a second copy elsewhere. Never auto-launch a governance chat.
-export function selectLead({ member, requested, recent, chats, read = id => readOrcaChat(id)?.record, skip = [] }) {
+export function selectLead({ member, requested, recent, chats, read = id => readOrcaChat(id)?.record, skip = [], checkOwner = false }) {
   const root = member.worktree_path;
   const fallback = member.chat_channel === 'web_ego' ? webAddress(member.web_chat_url) : null;
   const candidates = new Set([requested, ...recent, fallback, member.orca_chat_session_id]);
@@ -161,10 +232,16 @@ export function selectLead({ member, requested, recent, chats, read = id => read
     }
     const rec = read(id);
     const live = findPrimaryLive(chats, id, rec);
-    if (rec === undefined && !live) return { id, web: false, hold: 'queued_for_inventory' };
+    if (rec === undefined || (checkOwner && (panesFor(chats, id, rec).length > 1 ||
+        (live && (!rec?.tab_open || !sameMailbox(live, rec) || !matches(root, rec.workspace_path)))))) {
+      return { id, web: false, hold: 'queued_for_inventory' };
+    }
     if (!matchesOpenChat(id, root, rec, live)) continue;
     const runtime = resolvePrimaryRuntime({ ...member, orca_chat_session_id: id }, rec, live);
-    return { id, web: false, hold: sessionDeliveryHold(runtime, live?.state) };
+    // Only defer the aggregate working check to the two-source owner check.
+    // A fallback or an unrelated notification never qualifies.
+    const defer = checkOwner && id === requested && monitoringOnly(live);
+    return { id, web: false, hold: sessionDeliveryHold(runtime, defer ? null : live?.state) };
   }
   return null;
 }

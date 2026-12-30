@@ -241,6 +241,34 @@ export function assertCanRotateRoleSession(db, role, { taskId = null, requesterR
   }
 }
 
+// Resolve the purpose from the original event, never from the notification text.
+// A direct message to PM is still ordinary PM work in a two-tier team.
+export function isOwnerReport(db, row) {
+  const { target_role: role, trigger_event_id: event, dedup_key: key } = row;
+  const handoff = role === 'lead' && /^handoff:(\d+):(TASK-\d+)$/.exec(key);
+  if (handoff) {
+    const task = db.prepare('SELECT origin_event_id FROM tasks WHERE id=?').get(handoff[2]);
+    return task?.origin_event_id === Number(handoff[1]) &&
+      reportAddress(db, { taskId: handoff[2] }) === row.target_session_id;
+  }
+  if (!event || !['lead', 'pm'].includes(role)) return false;
+  const source = db.prepare('SELECT event_type, epic_id, payload_json FROM events WHERE id=?').get(event);
+  if (source?.event_type === 'EPIC_READY_FOR_LEAD') return key === `epic:${source.epic_id}:ready_for_lead`;
+  if (source?.event_type !== 'ROLE_NOTIFY_REQUESTED' || key !== `notify:${event}`) return false;
+  const payload = parseJsonSafe(source.payload_json, {});
+  return payload?.target_role === role && (role === 'lead' || payload.rerouted_from === 'lead');
+}
+
+// Include the address and the original event. A later result with the same text
+// (or a different destination) is independent. A missing receipt is not success.
+function deliveredReport(db, row) {
+  if (!row.dedup_key || !isOwnerReport(db, row)) return null;
+  return db.prepare(`SELECT id FROM pending_deliveries
+    WHERE target_role=? AND target_session_id IS ? AND trigger_event_id IS ? AND dedup_key=?
+      AND subject=? AND body=? AND status='DELIVERED' AND delivered_at IS NOT NULL
+    LIMIT 1`).get(row.target_role, row.target_session_id, row.trigger_event_id, row.dedup_key, row.subject, row.body);
+}
+
 /**
  * Durable Coalescing Pending Delivery Queue helpers (`pending_deliveries` table).
  * Guarantees that concurrent events for a busy (`working`) or unbound role are NEVER dropped
@@ -277,14 +305,21 @@ export function enqueuePendingDelivery(
   const rotateInt = rotateRequested && !isGovernanceRole(normRole) ? 1 : 0;
 
   if (cleanDedup) {
+    const delivered = deliveredReport(db, {
+      target_role: normRole, target_session_id: cleanTargetSession, trigger_event_id: triggerEventId,
+      dedup_key: cleanDedup, subject: cleanSubject, body: cleanBody,
+    });
+    if (delivered) return { id: delivered.id, coalesced: true };
     const existing = db
       .prepare(
         `SELECT id, urgent, rotate_requested, target_session_id FROM pending_deliveries
          WHERE target_role = ? AND status = 'QUEUED' AND dedup_key = ?
            AND target_session_id IS ?
+           AND (target_role NOT IN ('lead','pm') OR last_error IS NOT 'receipt_unknown' OR
+                (trigger_event_id IS ? AND subject=? AND body=?))
          ORDER BY id DESC LIMIT 1`
       )
-      .get(normRole, cleanDedup, cleanTargetSession);
+      .get(normRole, cleanDedup, cleanTargetSession, triggerEventId, cleanSubject, cleanBody);
     if (existing) {
       db.prepare(
         `UPDATE pending_deliveries
@@ -414,7 +449,9 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     }
 
     const mNotify = key.match(/^notify:(\d+)$/);
-    if (!obsolete && mNotify && targetRole !== 'lead') {
+    // A merged PM may also be the recipient of a final report after closure.
+    if (!obsolete && row.last_error !== 'receipt_unknown' && deliveredReport(db, row)) obsolete = true;
+    if (!obsolete && mNotify && targetRole !== 'lead' && !isOwnerReport(db, row)) {
       const evId = Number(mNotify[1]);
       const ev = db.prepare(`SELECT task_id, epic_id, created_at FROM events WHERE id = ?`).get(evId);
       if (ev?.task_id) {
