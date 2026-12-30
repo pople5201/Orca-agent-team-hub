@@ -3190,7 +3190,7 @@ describe('13. Single-primary-session reuse, coalescing queue, governance hard-lo
   });
 
   test('primary session binding, model/MCP drift detection, Antigravity read-only transcript reader & zero Claude settings mutation', async () => {
-    const base = makeTempDir('team-hub-ctx-');
+    const base = fs.realpathSync(makeTempDir('team-hub-ctx-'));
     const homeDir = path.join(base, 'hub-home');
     const repoDir = path.join(base, 'ctx-repo');
     const fakeOrcaData = path.join(base, 'orca-data');
