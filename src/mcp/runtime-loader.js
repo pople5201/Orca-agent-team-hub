@@ -7,6 +7,7 @@ import readline from 'node:readline';
 
 const TARGET_COMMENT = /^\s*\/\/\s*team-hub-mcp-target:\s*(.+?)\s*$/m;
 const MAX_FINGERPRINT_BYTES = 64 * 1024 * 1024;
+const RUNTIME_PROBE_TIMEOUT_MS = 2000;
 
 function fileExists(file) {
   try {
@@ -108,22 +109,38 @@ export function resolveActiveRuntimeSpec({ currentSourcePath, env = process.env 
   if (!currentSourcePath || !path.isAbsolute(currentSourcePath)) {
     throw new Error('缺少当前 Team-Hub MCP 源码路径。');
   }
-  const fallback = trustedTarget(currentSourcePath);
+  let fallback = null;
+  let fallbackError = null;
+  try {
+    fallback = trustedTarget(currentSourcePath);
+  } catch (err) {
+    fallbackError = err;
+  }
   const homeBase = env.TEAM_HUB_HOME || path.join(os.homedir(), '.team-hub');
   const entryPath = path.join(homeBase, 'mcp-entry.mjs');
-  if (!fileExists(entryPath)) return fallback;
+  if (!fileExists(entryPath)) {
+    if (fallback) return fallback;
+    throw fallbackError;
+  }
 
   let raw;
   try {
     raw = fs.readFileSync(entryPath, 'utf8');
   } catch {
-    return fallback;
+    if (fallback) return fallback;
+    throw fallbackError;
   }
   const match = raw.match(TARGET_COMMENT);
   if (!match?.[1] || !path.isAbsolute(match[1])) {
+    if (fallback) return fallback;
     throw new Error('Team-Hub MCP 入口缺少合法的激活目标。');
   }
-  return trustedTarget(match[1].trim());
+  try {
+    return trustedTarget(match[1].trim());
+  } catch (err) {
+    if (fallback) return fallback;
+    throw err;
+  }
 }
 
 function idKey(id) {
@@ -195,7 +212,10 @@ class RuntimeProcess {
       this.child.once('spawn', onSpawn);
       this.child.once('error', onError);
     });
-    await this.request({ jsonrpc: '2.0', id: '__team_hub_runtime_probe__', method: 'ping' });
+    await this.request(
+      { jsonrpc: '2.0', id: '__team_hub_runtime_probe__', method: 'ping' },
+      { timeoutMs: RUNTIME_PROBE_TIMEOUT_MS }
+    );
     return this;
   }
 
@@ -218,6 +238,7 @@ class RuntimeProcess {
       const pending = this.pending.get(idKey(id));
       if (pending) {
         this.pending.delete(idKey(id));
+        if (pending.timer) clearTimeout(pending.timer);
         pending.resolve(message);
       }
     }
@@ -225,12 +246,13 @@ class RuntimeProcess {
 
   #failPending(error) {
     for (const pending of this.pending.values()) {
+      if (pending.timer) clearTimeout(pending.timer);
       pending.reject(error);
     }
     this.pending.clear();
   }
 
-  request(message) {
+  request(message, { timeoutMs = 0 } = {}) {
     if (!this.child?.stdin || this.child.exitCode !== null || this.child.killed) {
       return Promise.reject(this.exitError || new Error('MCP runtime is unavailable.'));
     }
@@ -242,16 +264,25 @@ class RuntimeProcess {
     }
     const key = idKey(message.id);
     return new Promise((resolve, reject) => {
-      this.pending.set(key, { resolve, reject });
+      const pending = { resolve, reject, timer: null };
+      if (timeoutMs > 0) {
+        pending.timer = setTimeout(() => {
+          if (!this.pending.delete(key)) return;
+          reject(new Error(`MCP runtime probe timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+      }
+      this.pending.set(key, pending);
       try {
         this.child.stdin.write(raw, (err) => {
           if (err) {
             this.pending.delete(key);
+            if (pending.timer) clearTimeout(pending.timer);
             reject(err);
           }
         });
       } catch (err) {
         this.pending.delete(key);
+        if (pending.timer) clearTimeout(pending.timer);
         reject(err);
       }
     });
@@ -321,11 +352,14 @@ export function startStdioHost({ currentSourcePath, env = process.env } = {}) {
     } catch {
       message = null;
     }
+    const isNotification = Boolean(message && !Object.prototype.hasOwnProperty.call(message, 'id'));
     let runtime;
     try {
       runtime = await ensureRuntime();
     } catch (err) {
-      write(internalError(message?.id ?? null, `无法加载受信任的 Team-Hub MCP 运行时：${err.message}`));
+      if (!isNotification) {
+        write(internalError(message?.id ?? null, `无法加载受信任的 Team-Hub MCP 运行时：${err.message}`));
+      }
       return;
     }
     try {
@@ -334,7 +368,7 @@ export function startStdioHost({ currentSourcePath, env = process.env } = {}) {
       );
       if (response) write(response);
     } catch (err) {
-      if (message?.id !== undefined || !message) {
+      if (!isNotification) {
         write(internalError(message?.id ?? null, `Team-Hub MCP 请求未完成：${err.message}`));
       }
     }

@@ -24,6 +24,7 @@ class JsonRpcClient {
     this.child = child;
     this.buffer = '';
     this.waiters = [];
+    this.unexpected = [];
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       this.buffer += chunk;
@@ -33,8 +34,10 @@ class JsonRpcClient {
         const line = this.buffer.slice(0, newline).trim();
         this.buffer = this.buffer.slice(newline + 1);
         if (!line) continue;
+        const message = JSON.parse(line);
         const waiter = this.waiters.shift();
-        if (waiter) waiter.resolve(JSON.parse(line));
+        if (waiter) waiter.resolve(message);
+        else this.unexpected.push(message);
       }
     });
     child.stdout.on('error', (err) => this.#fail(err));
@@ -57,6 +60,11 @@ class JsonRpcClient {
 
   notify(message) {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  async waitForQuiet(ms = 100) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    assert.deepEqual(this.unexpected, []);
   }
 
   async close() {
@@ -122,7 +130,6 @@ async function runtimeMetadata(client, id, worktreePath) {
 
 test('stable stdio host switches same-path source and dependency fingerprints without reconnecting', async (t) => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'task008-live-update-')));
-  const packageRoot = path.join(base, 'package');
   const hubHome = path.join(base, '.team-hub');
   const repoRoot = path.join(base, 'projects', 'mcp-probe');
   fs.mkdirSync(path.dirname(repoRoot), { recursive: true });
@@ -136,8 +143,6 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     env: { TEAM_HUB_HOME: hubHome, ORCA_USER_DATA_PATH: base },
   });
   const probeWorktree = project.members[0].worktree_path;
-  copyPackage(PROJECT_ROOT, packageRoot);
-  ensurePlugAndPlayBootstrap({ pluginRoot: packageRoot, env: { TEAM_HUB_HOME: hubHome } });
 
   t.after(() => {
     closeAllDbs();
@@ -145,8 +150,15 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
   });
 
   for (const direct of [false, true]) {
+    const packageRoot = path.join(base, direct ? 'package-direct-a' : 'package-manifest-a');
+    const nextPackageRoot = path.join(base, direct ? 'package-direct-b' : 'package-manifest-b');
+    copyPackage(PROJECT_ROOT, packageRoot);
+    copyPackage(PROJECT_ROOT, nextPackageRoot);
+    ensurePlugAndPlayBootstrap({ pluginRoot: packageRoot, env: { TEAM_HUB_HOME: hubHome } });
     const client = startHost({ packageRoot, hubHome, direct });
     await initialize(client);
+    client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await client.waitForQuiet();
     const beforeTools = await toolList(client, direct ? 10 : 2);
     const beforeRuntime = await runtimeMetadata(client, direct ? 11 : 3, probeWorktree);
     assert.equal(beforeRuntime.host_pid > 0, true);
@@ -188,8 +200,55 @@ test('stable stdio host switches same-path source and dependency fingerprints wi
     assert.equal(retainedRuntime.host_pid, beforeRuntime.host_pid);
     assert.equal(retainedRuntime.recovery_guidance.unsupported_host.length > 0, true);
 
-    fs.writeFileSync(serverPath, originalServer, 'utf8');
-    fs.writeFileSync(governancePath, originalGovernance, 'utf8');
+    fs.writeFileSync(
+      path.join(nextPackageRoot, 'src', 'mcp', 'server.js'),
+      "import readline from 'node:readline'; readline.createInterface({ input: process.stdin });\n",
+      'utf8'
+    );
+    ensurePlugAndPlayBootstrap({ pluginRoot: nextPackageRoot, env: { TEAM_HUB_HOME: hubHome } });
+    const retainedAfterProbeTimeout = await toolList(client, direct ? 17 : 9);
+    assert.deepEqual(retainedAfterProbeTimeout, afterTools);
+    const runtimeAfterProbeTimeout = await runtimeMetadata(client, direct ? 18 : 10, probeWorktree);
+    assert.equal(runtimeAfterProbeTimeout.runtime_generation, 3);
+
+    copyPackage(PROJECT_ROOT, nextPackageRoot);
+    ensurePlugAndPlayBootstrap({ pluginRoot: nextPackageRoot, env: { TEAM_HUB_HOME: hubHome } });
+    const movedPackage = path.join(base, direct ? 'package-direct-old' : 'package-manifest-old');
+    fs.renameSync(packageRoot, movedPackage);
+    const movedRuntime = await runtimeMetadata(client, direct ? 19 : 11, probeWorktree);
+    assert.equal(movedRuntime.runtime_generation, 4);
+    assert.equal(movedRuntime.host_pid, beforeRuntime.host_pid);
+
     await client.close();
   }
+});
+
+test('notifications stay silent when the active target is incomplete or cannot start', async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'task008-notification-')));
+  const packageRoot = path.join(base, 'package');
+  const hubHome = path.join(base, '.team-hub');
+  copyPackage(PROJECT_ROOT, packageRoot);
+  ensurePlugAndPlayBootstrap({ pluginRoot: packageRoot, env: { TEAM_HUB_HOME: hubHome } });
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const client = startHost({ packageRoot, hubHome, direct: false });
+  await initialize(client);
+  fs.writeFileSync(path.join(hubHome, 'mcp-entry.mjs'), '// incomplete activation\n', 'utf8');
+  client.notify({ jsonrpc: '2.0', method: 'notifications/cancelled' });
+  await client.waitForQuiet();
+  const fallback = await client.request({ jsonrpc: '2.0', id: 2, method: 'ping' });
+  assert.deepEqual(fallback.result, {});
+
+  const oldPackage = path.join(base, 'old-package');
+  fs.renameSync(packageRoot, oldPackage);
+  fs.writeFileSync(
+    path.join(hubHome, 'mcp-entry.mjs'),
+    `// team-hub-mcp-target: ${path.join(base, 'missing-package', 'src', 'mcp', 'server.js')}\n`,
+    'utf8'
+  );
+  client.notify({ jsonrpc: '2.0', method: 'notifications/cancelled' });
+  await client.waitForQuiet();
+  const failed = await client.request({ jsonrpc: '2.0', id: 3, method: 'ping' });
+  assert.equal(failed.error.code, -32001);
+  await client.close();
 });
