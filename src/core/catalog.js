@@ -885,30 +885,24 @@ export async function inspectRunningMcpProcesses({
 }
 
 /**
- * Gracefully sends SIGTERM ONLY to stale `team-hub/src/mcp/server.js` processes so
- * host clients respawn/reload the latest MCP tool schema on next reconnect.
+ * Reports old MCP processes without terminating them.
+ *
+ * The stable stdio host can migrate on a safe request boundary. Ending a
+ * process here would drop the host connection and can lose an in-flight call.
  */
 export async function restartStaleMcpProcesses({
   srcRoot = PACKAGE_SRC_ROOT,
   env = process.env,
 } = {}) {
   const status = await inspectRunningMcpProcesses({ srcRoot, env });
-  const killed = [];
-  const failed = [];
-  for (const proc of status.stale_processes) {
-    try {
-      process.kill(proc.pid, 'SIGTERM');
-      killed.push(proc.pid);
-    } catch (err) {
-      if (err && err.code !== 'ESRCH') {
-        failed.push({ pid: proc.pid, message: err.message });
-      }
-    }
-  }
   return {
     stale_detected: status.stale_count,
-    killed_pids: killed,
-    failed,
+    killed_pids: [],
+    retained_pids: status.stale_processes.map((proc) => proc.pid),
+    failed: [],
+    restart_supported: false,
+    guidance:
+      '保留现有 MCP 连接。稳定宿主会在下一次安全调用迁入合法激活版本，旧静态连接需按宿主支持边界由用户决定是否恢复。',
   };
 }
 

@@ -20,7 +20,7 @@ Usage:
 Options:
   --dev                     Load as an Orca development plugin (`orca plugin dev load`)
   --approve <fingerprint>   Pass explicit Orca approval fingerprint for trusted-worker plugin
-  --restart-mcp             Send SIGTERM to older running team-hub MCP server.js processes
+  --restart-mcp             Compatibility flag. Inspect old MCP processes without terminating them
   --skip-orca               Run tests and set up the standalone MCP launcher
   -h, --help                Show this help
 EOF
@@ -155,26 +155,16 @@ else
   echo "    Skipped (orca CLI not installed)."
 fi
 
-# Detect (and optionally restart) stale running MCP processes launched before this upgrade
+# Detect stale running MCP processes without terminating an existing connection.
 MCP_CHECK_ACTION="inspect"
-if [[ "$RESTART_STALE_MCP" == "1" ]]; then
-  MCP_CHECK_ACTION="restart"
-fi
 node --no-warnings -e "
   import { pathToFileURL } from 'node:url';
   const mod = await import(pathToFileURL(process.argv[1]).href);
   const action = process.argv[2];
-  if (action === 'restart') {
-    const res = await mod.restartStaleMcpProcesses();
-    if (res.killed_pids.length > 0) {
-      console.log('    [MCP] Restarted stale MCP processes (SIGTERM): ' + res.killed_pids.join(', '));
-    }
-  } else {
-    const st = await mod.inspectRunningMcpProcesses();
-    if (st.stale_count > 0) {
-      console.log('    [WARN] Detected ' + st.stale_count + ' stale team-hub MCP process(es) (PID: ' + st.stale_processes.map(p => p.pid).join(', ') + ').');
-      console.log('           Existing open chats still hold the old MCP tool list until restarted (click \"重启旧 MCP 进程\" in Orca panel or re-run with --restart-mcp).');
-    }
+  const st = await mod.inspectRunningMcpProcesses();
+  if (st.stale_count > 0) {
+    console.log('    [WARN] Detected ' + st.stale_count + ' possibly old team-hub MCP process(es) (PID: ' + st.stale_processes.map(p => p.pid).join(', ') + ').');
+    console.log('           Existing connections are retained. Stable hosts migrate on the next safe request; no MCP process is terminated.');
   }
 " "${PROJECT_DIR}/src/core/catalog.js" "$MCP_CHECK_ACTION" || true
 

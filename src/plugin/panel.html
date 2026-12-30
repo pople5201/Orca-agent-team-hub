@@ -1096,23 +1096,23 @@
         box.innerHTML =
           '<div class="card alert">' +
             '<strong>MCP 工具已更新（检测到 ' + esc(st.stale_count) + ' 个旧进程）</strong>' +
-            '<div class="muted">已打开的老对话仍连着旧版 MCP（PID: ' + esc(pids) + '），看不到新增工具或新字段。请重启旧进程，并重载/新开老对话以生效最新工具。</div>' +
+            '<div class="muted">检测到可能较旧的 MCP 连接（PID: ' + esc(pids) + '）。Team-Hub 会保留现有连接，不主动终止进程。具备稳定宿主能力的连接会在下一次安全调用迁入合法激活版本，旧静态连接按宿主支持边界处理。</div>' +
             '<div class="row">' +
-              '<button id="restartMcpBtn" class="danger sm">重启旧 MCP 进程</button>' +
+              '<button id="restartMcpBtn" class="sm">检查迁入状态</button>' +
             '</div>' +
           '</div>';
         document.getElementById('restartMcpBtn').onclick = async () => {
           const btn = document.getElementById('restartMcpBtn');
           btn.disabled = true;
-          btn.textContent = '重启中…';
+          btn.textContent = '检查中…';
           try {
             const res = await orca.plugin.request('team-hub.restartStaleMcp', {});
-            showNotice('已停止 ' + (res.killed_pids?.length || 0) + ' 个旧版 MCP 进程，请重载或新开老对话以接入最新工具');
+            showNotice('已保留 ' + (res.retained_pids?.length || 0) + ' 个现有 MCP 进程，未发送终止信号。稳定宿主会在下一次安全调用检查更新');
             await loadAll();
           } catch (err) {
-            showNotice('重启失败：' + (err?.message || String(err)), true);
+            showNotice('检查失败：' + (err?.message || String(err)), true);
             btn.disabled = false;
-            btn.textContent = '重启旧 MCP 进程';
+            btn.textContent = '检查迁入状态';
           }
         };
       }

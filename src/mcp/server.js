@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
 import { getLatestMcpSourceMtimeMs } from '../core/catalog.js';
 import { closeAllDbs } from '../core/db.js';
+import { startStdioHost } from './runtime-loader.js';
 import {
   TeamHubError,
   arbitrateTask,
@@ -723,6 +724,8 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   version: SERVER_INFO.version,
                   governance_checks: true,
                   pid: process.pid,
+                  host_pid: Number(process.env.TEAM_HUB_RUNTIME_HOST_PID || process.pid),
+                  runtime_generation: Number(process.env.TEAM_HUB_RUNTIME_GENERATION || 0),
                   tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
                   stale_on_disk: isStaleOnDisk,
@@ -769,7 +772,7 @@ function writeJsonLine(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-export function startStdioServer() {
+export function startStdioWorker() {
   const rl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
@@ -824,12 +827,23 @@ export function startStdioServer() {
     process.exit(0);
   });
 
-  console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
+  if (process.env.TEAM_HUB_MCP_SUPPRESS_READY !== '1') {
+    console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
+  }
+}
+
+export function startStdioServer() {
+  return startStdioHost({
+    currentSourcePath: fileURLToPath(import.meta.url),
+    env: process.env,
+  });
 }
 
 // Run when executed directly as CLI / MCP entrypoint
 const isMain =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (isMain && process.env.TEAM_HUB_MCP_WORKER === '1') {
+  startStdioWorker();
+} else if (isMain) {
   startStdioServer();
 }
