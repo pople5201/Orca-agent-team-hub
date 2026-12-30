@@ -5,6 +5,7 @@ import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
 import { closeAllDbs } from '../core/db.js';
 import { isMainThread } from 'node:worker_threads';
 import { runtimeStatus } from './recovery.js';
+import { PURPOSES } from '../core/notification-policy.js';
 import {
   TeamHubError,
   arbitrateTask,
@@ -203,6 +204,8 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'epic_id', 'title', 'description', 'assignee_role', 'decision_scope'],
       properties: {
+        work_key: { type:'string', minLength:1, maxLength:128,
+          description:'Stable ID for one low-risk result in this Epic and handoff. Retry the same request with this key, use comments for progress.' },
         delivery_kind: { type: 'string', enum: ['code','artifact'], description: 'Research, content and market teams default to artifact. Use code for software.' },
         decision_scope: { type:'string', enum:Object.keys(SCOPES),
           description:'Only low-impact reversible work is routine. Declare consequential decisions for owner approval. ' + JSON.stringify(SCOPES) },
@@ -403,12 +406,14 @@ export const TOOLS = [
   {
     name: 'notify_role',
     description:
-      'Actively wake or notify a downstream/upstream team role (e.g. lead waking pm after epic_manage, pm waking frontend/backend after task_create, worker pinging pm on handoff). The Orca Team-Hub worker delivers the prompt directly into the target role chat within ~2s (strictly respects manual_only/agy_seo redline).',
+      'Record progress on the original task. Ready work, review and final acceptance are delivered automatically. Use purpose for exceptions. Preserve the original recipient, genuine requests, approvals and manual-only roles.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['worktree_path', 'target_role', 'message'],
       properties: {
+        purpose: {type:'string', enum:PURPOSES, description:'progress and resolved are ledger updates. Use decision or blocker for real issues, final for the current acceptance, result for a distinct new deliverable, review for independent checks.'},
+        reason_key: {type:'string', minLength:1, maxLength:128, description:'Stable issue ID for a decision or blocker. Send resolved with the same ID to close the issue.'},
         reply_to_event_id: { type: 'integer', minimum: 1, description: 'PM reply to an exact Lead handoff, including unscoped messages.' },
         retro_batch_id: { type: 'string', description: 'Required for a retrospective report to PM.' },
         findings: { type:'array', uniqueItems:true, items:{ type:'string', enum:Object.keys(FINDINGS) },
@@ -535,7 +540,7 @@ async function dispatchTool(name, args, env = process.env) {
       return createTask({
         deliveryKind: args.delivery_kind,
         originEventId: args.origin_event_id,
-        decisionScope:args.decision_scope,
+        decisionScope:args.decision_scope, workKey:args.work_key,
         ...common,
         epicId: args.epic_id,
         title: args.title,
@@ -625,6 +630,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'notify_role':
       return notifyRole({
+        purpose:args.purpose, reasonKey:args.reason_key,
         replyToEventId: args.reply_to_event_id,
         findings:args.findings,
         retroBatchId: args.retro_batch_id,

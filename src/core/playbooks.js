@@ -31,9 +31,12 @@ const inspect = '负责人亲审。仅要求看效果、查原因或抱怨“好
 const dispatch = '总控负责拆单、协调、独验、集成和回报。纯评审不派整改单。明确整改后按负责人诊断和原审批用 task_create 派执行岗，反复不达标安排另岗跨审或换人。高影响实施先由从未认领该单的岗位跨审当前版本，再由总控独立验收、集成，交负责人终审。';
 const boundary = '“全权处理、直接做、大胆改”只授权推进。代码、设计原稿、批量配置等实施交执行岗，负责人和总控均不代工。仅业主明确点名本人制作或本次不用团队时限当次指定范围例外，资金、模型、权限、全局规则和发布等门禁照常。旧规格、旧交接与当前分工冲突时，按最新业主决定暂停冲突写入、保留成果，交总控（PM）正式派工。恢复前核对 team_status 的 role_guide、governance_warnings 和 mcp_runtime.governance_checks。缺少新字段时按旧入口处理，先核实加载情况。缺派工或独验先补齐再报完成。';
 
-export function governanceGuide(role, merged = false) {
-  if (role === 'lead') return inspect + boundary;
-  if (role === 'pm') return (merged ? '兼任负责人同时履行两项职责。' + inspect : '') + dispatch + boundary;
+const routine = '普通小任务范围明确、单岗可完成、低风险且可撤回时，一张原单一次派工，原岗续办。进度、验证和返工证据只写原单。只有确需拍板、实质阻塞、一次最终验收才唤醒发起负责人。就绪派工、退回、提交和终验由系统投递，勿另发相同提醒。独立复核、审批、总控核收与负责人亲验照常。内容未变复用已核验证据，按变更和风险补验。';
+
+export function governanceGuide(role, merged = false, { previous = false } = {}) {
+  const policy = previous ? '' : routine;
+  if (role === 'lead') return inspect + boundary + policy;
+  if (role === 'pm') return (merged ? '兼任负责人同时履行两项职责。' + inspect : '') + dispatch + boundary + policy;
   return '';
 }
 
@@ -42,7 +45,8 @@ export function roleGuide(role, { merged = false } = {}) {
   if (role === 'lead') return guide + lead + ' 原生会话立项、交接或请求拍板时，从自己的环境读取 ORCA_AGENT_SESSION_ID 传 source_session_id，网页专用代理不传。';
   if (role === 'pm') return guide + (merged ? lead + pm + '兼负责人时直接向用户汇报。' :
     pm + '交接有编号时新单传 origin_event_id，回报传 reply_to_event_id。带 task_id、epic_id 或交接编号回报发起对话。');
-  return specialist[role] || '';
+  if (role === 'retro') return specialist.retro;
+  return (specialist[role] || '') + ' 在原单续办，日常证据用 task_heartbeat 或 task_arbitrate(comment)，交付用 task_submit。确实卡住才带任务编号向总控报告，不重复唤醒。';
 }
 
 export function defaultDelivery(template, role) {

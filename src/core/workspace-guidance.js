@@ -9,13 +9,13 @@ const begin = '<!-- TEAM-HUB-DELEGATION -->';
 const end = '<!-- /TEAM-HUB-DELEGATION -->';
 const checksum = data => data === null ? null : createHash('sha256').update(data).digest('hex');
 
-function block(role, merged) {
+function block(role, merged, previous = false) {
   const mode = merged ? 'merged_pm' : 'three_tier';
   const condition = role === 'pm' ? ' 且治理模式为 ' + mode : '';
   return [
     begin, '## Team-Hub 分工',
     '仅适用于本团队已启用的 .agent-role 为 ' + role + condition + ' 的工作区。启动、接续、压缩或切换后先按项目约定查询 team_status，以当前治理模式和 role_guide 为准。岗位或模式已变时忽略此段。',
-    governanceGuide(role, merged), end,
+    governanceGuide(role, merged, { previous }), end,
   ].join('\n');
 }
 
@@ -29,7 +29,7 @@ function nextGuide(original, role, merged) {
   const finish = text.indexOf(end);
   const prior = text.slice(start, finish + end.length);
   if (text.split('TEAM-HUB-DELEGATION').length !== 3 || start < 0 || finish <= start ||
-      ![block(role, true), block(role, false)].includes(prior)) {
+      ![true,false].some(mode => [block(role, mode),block(role, mode, true)].includes(prior))) {
     throw new Error('分工段有修改、重复或缺失，保留原件');
   }
   return text.replace(prior, desired);
