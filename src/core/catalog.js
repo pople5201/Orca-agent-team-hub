@@ -478,7 +478,7 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery 
     const agents = parsed?.result?.agents;
     // The panel wants one row per chat. Delivery must see conflicting panes
     // and distinguish a failed read from a successful empty inventory.
-    if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) ? agents : null;
+    if (forDelivery) return parsed?.ok !== false && !parsed?.result?.truncated && Array.isArray(agents) ? agents : null;
     return normalizeLiveChats(agents);
   } catch {
     return forDelivery ? null : [];

@@ -169,7 +169,7 @@ const OBSERVATION_LIMIT_MS = 2500;
 export function ownerDeliveryEvidence({ member, id, record, chats, live, workspaceId, worktreeId, started, now = Date.now() }) {
   if (!record?.tab_open || record.session_id !== id || record.staged_target ||
       !matches(member.worktree_path, record.workspace_path) || live.failed ||
-      worktreeId === false || (worktreeId && record.workspace_id !== worktreeId) || now < started || now - started > OBSERVATION_LIMIT_MS) return null;
+      (worktreeId && record.workspace_id !== worktreeId) || now < started || now - started > OBSERVATION_LIMIT_MS) return null;
   const details = panesFor(chats, id, record);
   const hosts = panesFor(live.agents, id, record);
   if (details.length > 1 || hosts.length > 1) return null;
@@ -185,7 +185,8 @@ export function ownerDeliveryEvidence({ member, id, record, chats, live, workspa
       (chat.mainAgentState != null && chat.mainAgentState !== 'done'))) return null;
   if (!host && (!live.unsupported || workspaceId)) return null;
   if (host && (!sameMailbox(host, record, workspaceId) || host.kind === 'terminal' ||
-      host.state !== chat.state || (host.mainAgentState != null && host.mainAgentState !== 'done') ||
+      host.state !== chat.state || (host.paneKey != null && chat.paneKey != null && host.paneKey !== chat.paneKey) ||
+      (host.mainAgentState != null && host.mainAgentState !== 'done') ||
       (host.workingMode != null && host.workingMode !== chat.workingMode))) return null;
 
   const updated = chat?.updatedAt;
@@ -210,7 +211,7 @@ export function ownerDeliveryEvidence({ member, id, record, chats, live, workspa
       record.journal_activity_ms, record.model, record.effort, record.created_at_ms,
       record.provider, record.boundary_fence, record.boundary_ms, chat?.kind, chat?.state, chat?.workingMode,
       chat?.mainAgentState, chat?.stateStartedAt, chat?.hostId, chat?.worktreeId, chat?.agent,
-      chat?.sessionId, chat?.windowId, chat?.paneId, host?.windowId, host?.paneId,
+      chat?.sessionId, chat?.windowId, chat?.paneId, chat?.paneKey, host?.windowId, host?.paneId, host?.paneKey,
       host?.rawSessionId, host?.state, host?.workingMode, host?.mainAgentState,
       host?.stateStartedAt < live.queriedAt ? host.stateStartedAt : null, turn(chat), turn(host)]),
   };

@@ -309,10 +309,11 @@ async function memberProject(orca, projectId, project) {
   return projects.find(p => p.path === root && p.team_project_id === projectId);
 }
 
-async function listOrcaWorkspaces(orca) {
+async function listOrcaWorkspaces(orca, { complete = false } = {}) {
   if (!orca.host.has('workspace.list')) return [];
   try {
     const res = await orca.host.call('workspace.list', {});
+    if (complete && (res?.truncated || !Array.isArray(res?.workspaces))) return [];
     return res?.workspaces || [];
   } catch (err) {
     orca.log(`workspace.list failed: ${err.message}`);
@@ -688,12 +689,17 @@ async function resolveMemberOrcaWorkspaceId(orca, projectId, role, { allowBind =
   const member = (board.members || []).find((m) => m.role === normRole);
   if (!member) throw new Error(`Member "${role}" not found.`);
 
-  const workspaces = await listOrcaWorkspaces(orca);
-  if (member.orca_workspace_id) {
-    const exact = workspaces.find((w) => w.id === member.orca_workspace_id);
-    if (exact && canonPath(exact.path) === canonPath(member.worktree_path)) return { workspaceId: exact.id, member, path: exact.path };
+  const started = Date.now();
+  const workspaces = await listOrcaWorkspaces(orca, { complete: !allowBind });
+  const exact = member.orca_workspace_id && workspaces.find(w =>
+    w.id === member.orca_workspace_id && canonPath(w.path) === canonPath(member.worktree_path));
+  if (!allowBind) {
+    // Retain the complete first observation for the owner check. Do not use
+    // the ordinary path-based auto-binding below for addressed reports.
+    return { workspaceId: exact?.id || null, member, path: member.worktree_path, workspaces, started };
   }
-  if (allowBind && member.worktree_path) {
+  if (exact) return { workspaceId: exact.id, member, path: exact.path };
+  if (member.worktree_path) {
     const targetReal = canonPath(member.worktree_path);
     const byPath = workspaces.find((w) => canonPath(w.path) === targetReal);
     if (byPath) {
@@ -885,36 +891,47 @@ async function launchMemberSession(
 
 // A host identity and an agent worktree ID are different namespaces. Join
 // them through a unique row from this repository, never a path-only fallback.
-async function ownerWorkspace(orca, projectId, resolved) {
-  const { member, workspaceId } = resolved;
-  if (!workspaceId) return !orca.host.has('workspace.list') && !member.orca_workspace_id ? null : false;
-  if (workspaceId !== member.orca_workspace_id) return false;
+async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
+  const saved = member.orca_workspace_id;
+  if (!orca.host.has('workspace.list')) {
+    // Legacy headless delivery still requires an independently verified open tab.
+    return saved ? null : { workspaceId: null, worktreeId: null };
+  }
   try {
     const project = readRegistry().projects[projectId];
     const root = project.repo_root;
     const dir = fs.realpathSync(member.worktree_path);
     const location = resolveProjectLocation(dir);
     if (location.projectId !== projectId || location.repoRoot !== root || location.worktreeRoot !== dir ||
-        project.worktrees?.[member.role] !== dir || project.git_common_dir !== location.gitCommonDir) return false;
-    const workspaces = await listOrcaWorkspaces(orca);
-    const matches = workspaces.filter(w => w.id === workspaceId || canonPath(w.path) === dir);
+        project.worktrees?.[member.role] !== dir || project.git_common_dir !== location.gitCommonDir) return null;
+
+    // A newly provisioned team's profile may have only a chat binding. Resolve
+    // both IDs for this attempt without writing a guessed or stale binding.
+    const workspaces = initialWorkspaces ?? await listOrcaWorkspaces(orca, { complete: true });
+    const matches = workspaces.filter(w => canonPath(w.path) === dir);
     const [workspace] = matches;
-    if (matches.length !== 1 || workspace.id !== workspaceId || canonPath(workspace.path) !== dir ||
-        (workspace.hostId && workspace.hostId !== 'local')) return false;
-    if (!workspaceId.startsWith('identity:')) return workspaceId;
-    if (!workspaceId.startsWith('identity:wt2:local:')) return false;
+    if (matches.length !== 1 || !workspace.id || (saved && workspace.id !== saved) ||
+        workspaces.filter(w => w.id === workspace.id).length !== 1 || workspace.kind === 'folder' ||
+        (workspace.hostId && workspace.hostId !== 'local')) return null;
+    const workspaceId = workspace.id;
+    const identity = workspaceId.startsWith('identity:');
+    if (identity && !workspaceId.startsWith('identity:wt2:local:')) return null;
+    // Keep the pre-bound legacy single-ID path. Empty profiles always need
+    // the repository inventory, even when the identifiers look identical.
+    if (!identity && saved) return { workspaceId, worktreeId: workspaceId };
+
     const inventory = await listOrcaProjectWorktrees({ repoPath: root });
-    const rows = inventory.filter(w =>
-      'identity:' + w.identity?.key === workspaceId || canonPath(w.path) === dir);
+    const matchesId = w => identity ? 'identity:' + w.identity?.key === workspaceId : w.id === workspaceId;
+    const rows = inventory.filter(w => matchesId(w) || canonPath(w.path) === dir);
     const [tree] = rows;
-    if (rows.length !== 1 || 'identity:' + tree.identity?.key !== workspaceId ||
-        !tree.id || inventory.filter(w => w.id === tree.id).length !== 1 ||
-        canonPath(tree.path) !== dir || tree.isArchived || tree.isMainWorktree ||
-        (tree.hostId && tree.hostId !== 'local') || (tree.identity.hostId && tree.identity.hostId !== 'local') ||
-        (tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return false;
-    return tree.id;
+    if (rows.length !== 1 || !matchesId(tree) || !tree.id ||
+        inventory.filter(w => w.id === tree.id).length !== 1 || canonPath(tree.path) !== dir ||
+        tree.isArchived || tree.isMainWorktree ||
+        [tree.hostId, tree.identity?.hostId, tree.identity?.executionHostId].some(id => id && id !== 'local') ||
+        (tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return null;
+    return { workspaceId, worktreeId: tree.id };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -948,7 +965,7 @@ async function inspectWorkspaceLiveSessions(orca, workspaceId, boundSessionId = 
     const chatSession = sorted.find((a) => a.orcaSessionId);
     return {
       queriedAt,
-      failed: !Array.isArray(res?.agents),
+      failed: Boolean(res?.truncated) || !Array.isArray(res?.agents),
       busy,
       primaryBusy,
       sessionId: primaryAgent?.orcaSessionId || chatSession?.orcaSessionId || null,
@@ -1035,7 +1052,7 @@ export async function deliverCoalescedBundleForRole(
     return { woken: false, via: 'queued_after_rebind', role };
   }
   const pick = (chats) => selectLead({ member, requested, recent: recentLeads(db), chats, skip, checkOwner });
-  const started = Date.now();
+  const started = resolved.started ?? Date.now();
   const initial = checkOwner ? await loadChats({ forDelivery: true }) : null;
   if (checkOwner && !initial) return { woken: false, via: 'queued_for_inventory', role };
   const route = requested && !isManual ? pick(initial || await loadChats()) : null;
@@ -1225,13 +1242,14 @@ export async function deliverCoalescedBundleForRole(
 
   const boundSessionId = route?.id || member.orca_chat_session_id || null;
   const owner = checkOwner && address === boundSessionId;
-  const observe = (chats, live, record, worktreeId) => ownerDeliveryEvidence({
-    member, id: boundSessionId, record, chats, live, workspaceId: resolved.workspaceId, worktreeId, started,
+  const observe = (chats, live, record, binding) => ownerDeliveryEvidence({
+    member, id: boundSessionId, record, chats, live, ...binding, started,
   });
   const original = owner ? readOrcaChat(boundSessionId)?.record : null;
-  const worktreeId = owner && await ownerWorkspace(orca, projectId, resolved);
-  const live = await inspectWorkspaceLiveSessions(orca, resolved.workspaceId, boundSessionId);
-  const first = owner ? observe(initial, live, original, worktreeId) : null;
+  const binding = owner ? await ownerWorkspace(orca, projectId, member, resolved.workspaces) : resolved;
+  if (!binding) return { woken: false, via: 'queued_for_inventory', role };
+  const live = await inspectWorkspaceLiveSessions(orca, binding.workspaceId, boundSessionId);
+  const first = owner ? observe(initial, live, original, binding) : null;
   if (owner && !first) return { woken: false, via: 'queued_for_inventory', role };
   if (!owner && (route ? live.primaryBusy : live.busy)) {
     return { woken: false, via: 'queued_while_working', role, label, queued_count: bundle.count };
@@ -1299,13 +1317,16 @@ export async function deliverCoalescedBundleForRole(
     if (owner) {
       // After all waits (including drift alerts), read the host then the CLI
       // again. No asynchronous work between the final checks and dispatch.
-      const currentTree = await ownerWorkspace(orca, projectId, resolved);
-      const current = await inspectWorkspaceLiveSessions(orca, resolved.workspaceId, boundSessionId);
+      const currentTree = await ownerWorkspace(orca, projectId, member);
+      if (!currentTree || currentTree.workspaceId !== binding.workspaceId || currentTree.worktreeId !== binding.worktreeId) {
+        return { woken: false, via: 'queued_for_inventory', role, label, queued_count: bundle.count };
+      }
+      const current = await inspectWorkspaceLiveSessions(orca, currentTree.workspaceId, boundSessionId);
       const fresh = await loadChats({ forDelivery: true });
       const last = fresh && observe(fresh, current, readOrcaChat(boundSessionId)?.record, currentTree);
       const profile = db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
       const selected = last && route ? pick(fresh) : null;
-      if (!last || last.identity !== first.identity || currentTree !== worktreeId ||
+      if (!last || last.identity !== first.identity ||
           !profile?.enabled || profile.manual_only || profile.chat_channel !== member.chat_channel ||
           canonPath(profile.worktree_path) !== canonPath(resolved.path) ||
           profile.orca_workspace_id !== member.orca_workspace_id ||

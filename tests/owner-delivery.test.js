@@ -17,7 +17,7 @@ const done = { state: 'done' };
 
 // Every assertion below uses the real event watcher, drain, CLI subprocess and
 // outbox. The mock records actual list and send calls, never marks a row itself.
-async function fixture(t, mode, dual = false) {
+async function fixture(t, mode, dual = false, preset = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'reports-'));
   const repo = path.join(root, 'repo');
   const cli = path.join(root, 'mock.cjs');
@@ -63,8 +63,9 @@ async function fixture(t, mode, dual = false) {
   records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(id, record(), 'native');
   records.prepare('INSERT INTO agent_session_tabs VALUES (?,?)').run(id, 'tab');
   const change = fields => records.prepare('UPDATE agent_session_records SET record_json=?').run(record(fields));
-  const bind = chat => updateMemberProfile({ projectId, role, orcaWorkspaceId: workspaceId, orcaChatSessionId: chat });
-  await bind(id);
+  const bind = (chat, orcaWorkspaceId = workspaceId) =>
+    updateMemberProfile({ projectId, role, orcaWorkspaceId, orcaChatSessionId: chat });
+  await bind(id, preset ? workspaceId : null);
   const status = await getTeamStatus({ worktreePath: tree('pm') });
   assert.equal(status.governance_mode, merged ? 'merged_pm' : 'three_tier');
   const epicId = lead ? (await manageEpic({ worktreePath: worktree, action: 'create', sourceSessionId: id,
@@ -82,9 +83,9 @@ if (args[0] === 'worktree' && args[1] === 'list') {
   output({ worktrees: JSON.parse(fs.readFileSync(__dirname + '/trees')) });
 } else if (args[0] === 'agent' && args[1] === 'list') {
   mark('L');
-  const agents = JSON.parse(fs.readFileSync(__dirname + '/inventory'));
-  if (agents === null) process.exit(1);
-  output({ agents });
+  const inventory = JSON.parse(fs.readFileSync(__dirname + '/inventory'));
+  if (inventory.agents === null) process.exit(1);
+  output(inventory);
 } else if (args[0] === 'orchestration' && args[1] === 'send') {
   const arg = flag => args[args.indexOf(flag) + 1];
   const body = arg('--body');
@@ -99,13 +100,14 @@ if (args[0] === 'worktree' && args[1] === 'list') {
 `, { mode: 0o700 });
   const detail = fields => ({ kind: 'chat', hostId: 'local', agent: 'codex', orcaSessionId: id,
     worktreeId, updatedAt: Date.now(), ...fields });
-  const inventory = rows => fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify(rows));
-  let onHost, count;
+  const inventory = (agents, truncated = false) =>
+    fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify({ agents, truncated }));
+  let onHost, count, onWorkspace, listings;
   const orca = {
     host: {
       has: key => ['workspace.list', 'agents.list'].includes(key),
       async call(key, options) {
-        if (key === 'workspace.list') return { workspaces: [workspace] };
+        if (key === 'workspace.list') return onWorkspace?.(++listings) ?? { workspaces: [workspace] };
         assert.equal(options.workspaceId, workspaceId);
         fs.appendFileSync(trace, 'H');
         return { agents: await onHost(++count) };
@@ -135,8 +137,9 @@ if (args[0] === 'worktree' && args[1] === 'list') {
     });
   });
   const poll = async ({ fields = monitoring, agents = [detail(fields)], state = fields.state,
-    host, receipt = 'ok' } = {}) => {
-    count = 0;
+    host, workspaces, receipt = 'ok' } = {}) => {
+    count = listings = 0;
+    onWorkspace = workspaces;
     inventory(agents);
     fs.writeFileSync(trace, '');
     fs.writeFileSync(path.join(root, 'receipt'), receipt);
@@ -165,10 +168,95 @@ if (args[0] === 'worktree' && args[1] === 'list') {
     return result;
   };
   return { hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
+    binding: () => db.prepare('SELECT orca_workspace_id FROM member_profiles WHERE role=?').get(role).orca_workspace_id,
     async reopen() { closeAllDbs(); db = await open(); } };
 }
 
 for (const mode of ['lead', 'merged']) {
+  for (const fields of [done, monitoring]) {
+    test(mode + ': empty workspace ID resolves on ' + fields.state + ' without changing the profile', async t => {
+      const f = await fixture(t, mode, true, false);
+      assert.equal(f.binding(), null);
+      if (fields === monitoring) await f.reopen();
+      f.workspace.kind = 'git';
+      f.trees([{ ...f.row, identity: { ...f.row.identity, executionHostId: 'local' } }]);
+      const dispatch = await f.poll({ fields, workspaces: () => ({
+        workspaces: [f.workspace, { id: 'remote', hostId: 'remote', path: '/elsewhere' }],
+        truncated: false, offlineHosts: ['remote'],
+      }) });
+      const repeat = await f.poll({ fields });
+      assert.deepEqual([dispatch, repeat], ['LWHWHLS55R', '']);
+      f.verify(0, 5, 1);
+      assert.equal(f.binding(), null);
+    });
+  }
+
+  // Keep all other evidence stable across both reads. The activity is old,
+  // but the independent CLI and host observations are from this poll.
+  for (const conflict of ['agent truncated', 'workspace truncated', 'execution host', 'pane key', 'folder']) {
+    test(mode + ': retain five reports on ' + conflict + ', then recover once', async t => {
+      const f = await fixture(t, mode, true);
+      const at = Date.now() - 3600000;
+      const chat = f.detail({ ...monitoring, updatedAt: at, paneKey: 'first' });
+      const host = { sessionId: 'native', state: 'working', stateStartedAt: at - 10000 };
+      f.records.prepare('INSERT INTO journal_chat_state VALUES (?,?)').run('original', at);
+      if (conflict === 'execution host') {
+        f.trees([{ ...f.row, identity: { ...f.row.identity, executionHostId: 'ssh:remote' } }]);
+      }
+      if (conflict === 'folder') f.workspace.kind = 'folder';
+      const options = { agents: [chat], host: () => [host] };
+      await f.hold({ ...options,
+        workspaces: n => ({ workspaces: [f.workspace], truncated: n >= 2 && conflict === 'workspace truncated' }),
+        host(n) {
+          if (n === 2 && conflict === 'pane key') f.inventory([{ ...chat, paneKey: 'second' }]);
+          if (n === 2 && conflict === 'agent truncated') f.inventory([chat], true);
+          return [host];
+        },
+      });
+      f.trees([f.row]);
+      f.workspace.kind = 'git';
+      assert.equal(await f.poll(options), 'LWHWHLS55R');
+      f.verify(0, 5, 1);
+      assert.equal(await f.poll(options), '');
+      f.verify(0, 5, 1);
+    });
+  }
+
+  test(mode + ': empty workspace ID rejects ambiguous inventories and a concurrent rebind', async t => {
+    const f = await fixture(t, mode, true, false);
+    const w = f.workspace;
+    for (const result of [{ workspaces: [] }, { workspaces: [w], truncated: true },
+      { workspaces: [w, { ...w, id: 'other' }] }, { workspaces: [w, { ...w, path: '/other' }] },
+      { workspaces: [{ ...w, hostId: 'remote' }] }, { workspaces: [{ ...w, kind: 'folder' }] }]) {
+      await f.hold({ fields: done, workspaces: () => result });
+      assert.equal(f.binding(), null);
+    }
+    await f.reopen();
+    for (const rows of [[], [f.row, f.row], [{ ...f.row, repoId: 'different' }],
+      [{ ...f.row, identity: { ...f.row.identity, executionHostId: 'remote' } }],
+      [{ ...f.row, identity: { key: 'wt2:local:wrong' } }]]) {
+      f.trees(rows);
+      await f.hold();
+      assert.equal(f.binding(), null);
+    }
+    f.trees([f.row]);
+    await f.hold({ fields: done, workspaces: n => ({ workspaces: [w], truncated: n === 2 }) });
+    await f.hold({ fields: done, workspaces: n => ({
+      workspaces: n === 1 ? [w] : [{ ...w, id: 'identity:wt2:local:next' }],
+    }) });
+    await f.hold({ host: async n => {
+      if (n === 2) await f.bind('original', 'identity:wt2:local:other');
+      return [{ sessionId: 'native', state: 'working', stateStartedAt: Date.now() }];
+    } });
+    assert.equal(f.binding(), 'identity:wt2:local:other');
+    await f.hold({ fields: done });
+    assert.equal(f.binding(), 'identity:wt2:local:other');
+    await f.bind('original', w.id);
+    assert.equal(await f.poll(), 'LWHWHLS55R');
+    assert.equal(await f.poll(), '');
+    f.verify(0, 5, 1);
+  });
+
   test(mode + ': host identity and native worktree ID must resolve to the same physical role tree', async t => {
     const f = await fixture(t, mode, true);
     const row = f.row;
