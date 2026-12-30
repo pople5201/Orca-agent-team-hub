@@ -166,7 +166,7 @@ function sameMailbox(agent, record, workspaceId = record.workspace_id) {
 // describes the last activity, not when the CLI answered the query.
 const OBSERVATION_LIMIT_MS = 2500;
 // The host may expose only an aggregate state for a provider-native ID.
-export function ownerDeliveryEvidence({ member, id, record, chats, live, workspaceId, worktreeId, started, now = Date.now() }) {
+export function ownerDeliveryEvidence({ member, id, record, chats, live, workspaceId, worktreeId, started, allowMonitoring, now = Date.now() }) {
   if (!record?.tab_open || record.session_id !== id || record.staged_target ||
       !matches(member.worktree_path, record.workspace_path) || live.failed ||
       (worktreeId && record.workspace_id !== worktreeId) || now < started || now - started > OBSERVATION_LIMIT_MS) return null;
@@ -174,7 +174,10 @@ export function ownerDeliveryEvidence({ member, id, record, chats, live, workspa
   const hosts = panesFor(live.agents, id, record);
   if (details.length > 1 || hosts.length > 1) return null;
   const [chat] = details, [host] = hosts;
-  const monitoring = monitoringOnly(chat);
+  // An old headless client may only keep its original address. Selecting a
+  // different chat always requires live proof from both inventories.
+  if (!allowMonitoring && (!workspaceId || !host || !chat)) return null;
+  const monitoring = allowMonitoring && monitoringOnly(chat);
   if (member.role === 'pm' && live.agents.some(a => a !== host && a.state === 'working')) return null;
 
   // Preserve the original headless, empty-inventory path for open idle tabs.

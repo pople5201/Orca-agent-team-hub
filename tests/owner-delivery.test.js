@@ -10,6 +10,8 @@ import { provisionGitTeamProject, updateMemberProfile } from '../src/core/provis
 import {
   enqueuePendingDelivery, getTeamStatus, listQueuedDeliveries, manageEpic, notifyRole,
 } from '../src/core/engine.js';
+import { listOrcaProjectWorktrees } from '../src/core/catalog.js';
+import { applyOrcaWorktreeLayout } from '../src/core/worktree-layout.js';
 import { maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
 
 const monitoring = { state: 'working', workingMode: 'monitoring', mainAgentState: 'done' };
@@ -17,7 +19,7 @@ const done = { state: 'done' };
 
 // Every assertion below uses the real event watcher, drain, CLI subprocess and
 // outbox. The mock records actual list and send calls, never marks a row itself.
-async function fixture(t, mode, dual = false, preset = true) {
+async function fixture(t, mode, dual = false, preset = true, backup = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'reports-'));
   const repo = path.join(root, 'repo');
   const cli = path.join(root, 'mock.cjs');
@@ -39,7 +41,7 @@ async function fixture(t, mode, dual = false, preset = true) {
   const lead = mode === 'lead', merged = mode === 'merged';
   const role = lead ? 'lead' : mode === 'worker' ? 'general_dev' : 'pm';
   const sender = merged ? 'builder' : mode === 'ordinary' ? 'general_dev' : 'pm';
-  const id = 'original';
+  const id = 'original', recipient = backup ? 'backup' : id;
   execFileSync('git', ['init', '-qb', 'main', repo]);
   execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
     'commit', '--allow-empty', '-qm', 'fixture']);
@@ -49,8 +51,23 @@ async function fixture(t, mode, dual = false, preset = true) {
   const worktree = tree(role), worktreeId = (dual ? 'repo::' : 'local::') + worktree;
   const key = 'wt2:local:fixture', workspaceId = dual ? 'identity:' + key : worktreeId;
   const workspace = { id: workspaceId, path: worktree, hostId: 'local', projectId: 'repo' };
-  const row = { id: worktreeId, path: worktree, identity: { key }, hostId: 'local', repoId: 'repo' };
-  const trees = rows => fs.writeFileSync(path.join(root, 'trees'), JSON.stringify(rows));
+  const row = { id: worktreeId, path: worktree, parentWorktreeId: null, identity: { key }, hostId: 'local', repoId: 'repo' };
+  const write = (name, data) => fs.writeFileSync(path.join(root, name), JSON.stringify(data));
+  const trees = (rows, extra = {}) => write('trees', {worktrees:rows, ...extra});
+  const alias = path.join(root, 'entry');
+  const projectRow = {id:'repo', path:alias, kind:'git', hostId:'local'};
+  const main = {id:'repo::'+alias, path:alias, hostId:'local', repoId:'repo', isMainWorktree:true};
+  const register = (projects = [projectRow], extra = {}) => write('projects', {projects, ...extra});
+  function link(target = 'repo') {
+    fs.rmSync(alias,{force:true});
+    fs.symlinkSync(target,alias,'dir');
+  }
+  function aliasOnly() {
+    link();
+    register();
+    trees([main,row]);
+    write('missing', {code:'repo_not_found', message:'missing repository'});
+  }
   trees([row]);
   records.exec(`
     CREATE TABLE agent_session_records(session_id,record_json,adopted_native_id);
@@ -71,16 +88,33 @@ async function fixture(t, mode, dual = false, preset = true) {
   const epicId = lead ? (await manageEpic({ worktreePath: worktree, action: 'create', sourceSessionId: id,
     title: 'fixture', goal: 'report', archSpec: 'test' })).epic.id : null;
 
+  if (backup) {
+    records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(recipient,record(),'second');
+    records.prepare('INSERT INTO agent_session_tabs VALUES (?,?)').run(recipient,'tab-B');
+    await manageEpic({worktreePath: worktree,action:'create',sourceSessionId:recipient,
+      title:'other',goal:'other work',archSpec:'read'});
+    records.prepare('DELETE FROM agent_session_tabs WHERE session_id=?').run(id);
+  }
   fs.writeFileSync(cli, `#!/usr/bin/env node
 const fs = require('node:fs'), args = process.argv.slice(2);
 const file = __dirname + '/trace';
 const mark = s => fs.appendFileSync(file, s);
 const output = result => process.stdout.write(JSON.stringify({ ok: true, result }));
-if (args[0] === 'worktree' && args[1] === 'list') {
-  mark('W');
-  if (args[args.indexOf('--repo') + 1] !== 'path:' + __dirname + '/repo' ||
+const read = name => JSON.parse(fs.readFileSync(__dirname + '/' + name));
+if (args[0] === 'project' && args[1] === 'list') {
+  if (args[args.indexOf('--environment') + 1] !== 'local') process.exit(2);
+  mark('P');
+  output(read('projects'));
+} else if (args[0] === 'worktree' && args[1] === 'list') {
+  const selector = args[args.indexOf('--repo') + 1];
+  const physical = selector === 'path:' + __dirname + '/repo';
+  mark(physical ? 'W' : 'A');
+  if ((!physical && selector !== 'path:' + __dirname + '/entry') ||
       args[args.indexOf('--environment') + 1] !== 'local') process.exit(2);
-  output({ worktrees: JSON.parse(fs.readFileSync(__dirname + '/trees')) });
+  if (physical && fs.existsSync(__dirname + '/missing')) {
+    process.stdout.write(JSON.stringify({ok:false,error:read('missing')}));
+    process.exitCode=1;
+  } else output(read('trees'));
 } else if (args[0] === 'agent' && args[1] === 'list') {
   mark('L');
   const inventory = JSON.parse(fs.readFileSync(__dirname + '/inventory'));
@@ -90,7 +124,7 @@ if (args[0] === 'worktree' && args[1] === 'list') {
   const arg = flag => args[args.indexOf(flag) + 1];
   const body = arg('--body');
   const hits = body.match(/result-[1-5]/g) || [];
-  if (arg('--to') !== 'orca_session_id:original' || arg('--from') !== 'team_hub') mark('X');
+  if (arg('--to') !== 'orca_session_id:${recipient}' || arg('--from') !== 'team_hub') mark('X');
   mark('S' + hits.length + new Set(hits).size + (body.includes('ordinary-only') ? 'P' : ''));
   const receipt = fs.readFileSync(__dirname + '/receipt', 'utf8');
   if (receipt === 'unknown') process.stdout.write('{}');
@@ -98,19 +132,24 @@ if (args[0] === 'worktree' && args[1] === 'list') {
   else { mark('R'); output({ id: 'accepted' }); }
 } else { mark('X'); process.exit(2); }
 `, { mode: 0o700 });
-  const detail = fields => ({ kind: 'chat', hostId: 'local', agent: 'codex', orcaSessionId: id,
+  const detail = fields => ({ kind: 'chat', hostId: 'local', agent: 'codex', orcaSessionId: recipient,
     worktreeId, updatedAt: Date.now(), ...fields });
   const inventory = (agents, truncated = false) =>
     fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify({ agents, truncated }));
-  let onHost, count, onWorkspace, listings;
+  let onHost, count, onWorkspace, listings, onProjects;
   const orca = {
     host: {
-      has: key => ['workspace.list', 'agents.list'].includes(key),
+      has: key => ['workspace.list', 'agents.list'].includes(key) || (key==='project.list' && Boolean(onProjects)),
       async call(key, options) {
-        if (key === 'workspace.list') return onWorkspace?.(++listings) ?? { workspaces: [workspace] };
+        if (key === 'project.list') return onProjects();
+        if (key === 'workspace.list') {
+          listings++;
+          return onWorkspace?.(listings) ?? { workspaces: [workspace] };
+        }
         assert.equal(options.workspaceId, workspaceId);
         fs.appendFileSync(trace, 'H');
-        return { agents: await onHost(++count) };
+        const result = await onHost(++count);
+        return Array.isArray(result) ? { agents:result } : result;
       },
     },
     panels: { post() {} },
@@ -137,13 +176,14 @@ if (args[0] === 'worktree' && args[1] === 'list') {
     });
   });
   const poll = async ({ fields = monitoring, agents = [detail(fields)], state = fields.state,
-    host, workspaces, receipt = 'ok' } = {}) => {
+    host, workspaces, projects, receipt = 'ok' } = {}) => {
+    onProjects = projects;
     count = listings = 0;
     onWorkspace = workspaces;
     inventory(agents);
     fs.writeFileSync(trace, '');
     fs.writeFileSync(path.join(root, 'receipt'), receipt);
-    onHost = host || (() => [{ sessionId: 'native', state, stateStartedAt: Date.now() }]);
+    onHost = host || (() => [{ sessionId: backup ? 'second' : 'native', state, stateStartedAt: Date.now() }]);
     await tick();
     return fs.readFileSync(trace, 'utf8');
   };
@@ -155,19 +195,21 @@ if (args[0] === 'worktree' && args[1] === 'list') {
     let count = 0;
     for (const row of wakes) {
       const data = JSON.parse(row.payload_json);
-      assert.ok(data.target_role === role && data.session_id === id && !data.fallback);
+      assert.ok(data.target_role === role && data.session_id === recipient && Boolean(data.fallback) === backup);
+      if (backup) assert.equal(data.requested_session_id,id);
       count += data.bundled_count;
     }
     assert.equal(count, delivered);
   }
   const hold = async (options, label) => {
     const result = await poll(options);
-    assert.match(result, /^[LHW]+$/, label);
+    assert.match(result, /^[LHWPA]+$/, label);
     verify(5);
     assert.ok(queued().every(r => r.attempts === 0 && !r.last_error), label);
     return result;
   };
   return { hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
+    repo, alias, main, projectRow, write, register, link, aliasOnly, workspaceCalls:()=>listings,
     binding: () => db.prepare('SELECT orca_workspace_id FROM member_profiles WHERE role=?').get(role).orca_workspace_id,
     async reopen() { closeAllDbs(); db = await open(); } };
 }
@@ -448,4 +490,231 @@ test('rejection retries, unknown receipt is never retried or mistaken for delive
   await f.send('result-1');
   assert.equal(await f.poll(), 'LHHLS11R');
   f.verify(5, 1, 1);
+});
+
+function observation(t, f, label, calls, start) {
+  const count = key => calls.split(key).length - 1;
+  t.diagnostic(JSON.stringify({label, ms:Math.round(performance.now()-start),
+    workspace:f.workspaceCalls(), physical:count('W'), projects:count('P'), registered:count('A'),
+    host:count('H'), cli:count('L'), send:count('S'), receipts:count('R'), pending:f.queued().length,
+    attempts:f.queued().reduce((sum,r)=>sum+r.attempts,0)}));
+}
+
+for (const mode of ['lead','merged']) for (const preset of [false,true]) for (const fields of [done,monitoring]) {
+  const label = ['alias',mode,preset?'bound':'empty',fields===done?'done':'monitoring'].join(' ');
+  test(label,async t=>{
+    const f=await fixture(t,mode,true,preset);
+    const before=f.binding();
+    f.aliasOnly();
+    const start=performance.now(), first=await f.poll({fields});
+    observation(t,f,label,first,start);
+    const second=await f.poll({fields});
+    assert.deepEqual([first,second],['LWPAHWPAHLS55R','']);
+    f.verify(0,5,1);
+    assert.equal(f.binding(),before);
+  });
+}
+
+const idle = {sessionId:'second',state:'done',stateStartedAt:Date.now()-10000};
+const busy = {...idle,state:'working'};
+for (const problem of ['empty busy','empty absent','bound truncated','host error','bound busy','monitoring','idle']) {
+  test('backup matrix '+problem,async t=>{
+    const f=await fixture(t,'lead',true,!problem.startsWith('empty'),true);
+    const before=f.binding();
+    const start=performance.now();
+    const calls=await f.poll({fields:problem==='monitoring'?monitoring:done,
+      agents:problem==='empty absent'?[]:undefined,
+      workspaces:()=>({workspaces:[f.workspace],truncated:problem==='bound truncated'}),
+      host() {
+        if(problem==='host error') throw Error('unavailable');
+        return [problem==='idle'?idle:busy];
+      }});
+    observation(t,f,problem,calls,start);
+    if(problem==='idle') assert.equal(calls,'LWH'+'WHL'+'S55R');
+    else {
+      assert.ok(!/[XS]/.test(calls));
+      f.verify(5);
+      assert.ok(f.queued().every(r=>!r.attempts && !r.last_error));
+      assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+    }
+    f.verify(0,5,1);
+    assert.equal(await f.poll({fields:done}),'');
+    assert.equal(f.binding(),before);
+  });
+}
+
+test('shared alias inventory is usable by grouped layout and only addresses the registered role',async t=>{
+  const f=await fixture(t,'merged',true);
+  f.aliasOnly();
+  const inventory=await listOrcaProjectWorktrees({repoPath:f.repo});
+  assert.deepEqual(inventory.map(w=>w.id),[f.main.id,f.row.id]);
+  const read=()=>applyOrcaWorktreeLayout({repoPath:f.repo,layout:'grouped',
+    members:[{role:'pm',worktree_path:f.workspace.path,orca_workspace_id:f.workspace.id}]});
+  const result=await read();
+  assert.deepEqual([result.changed,result.unchanged,result.skipped.length,result.failed.length],[0,1,0,0]);
+  f.register([f.projectRow,{...f.projectRow,id:'other'}]);
+  await assert.rejects(read());
+});
+
+test('untrusted registration, incomplete coverage or foreign Git tree cannot supply an alias',async t=>{
+  const f=await fixture(t,'lead',true,false);
+  f.aliasOnly();
+  const read=()=>listOrcaProjectWorktrees({repoPath:f.repo});
+  const other=path.join(path.dirname(f.repo),'other');
+  execFileSync('git',['init','-qb','main',other]);
+  const p=f.projectRow;
+  const denied=[
+    ()=>f.link('nonexistent'), ()=>f.link('other'), ()=>f.register([]),
+    ()=>f.register([p,{...p,id:'second'}]), ()=>f.register([p,{...p,path:other}]),
+    ()=>f.register([{...p,kind:'folder'}]), ()=>f.register([{...p,hostId:'ssh:other'}]),
+    ()=>f.register([{...p,id:'other'}]), ()=>f.register([p],{truncated:true}),
+    ()=>f.register([p],{offlineHosts:['local']}),
+    ()=>f.trees([f.main,f.row],{truncated:true}),
+    ()=>f.trees([f.row]), ()=>f.trees([f.main,f.row,f.row]),
+    ()=>f.trees([{...f.main,path:other},f.row]),
+    ()=>f.trees([f.main,{...f.row,path:other}]),
+    ()=>f.trees([f.main,{...f.row,repoId:'other'}]),
+    ()=>f.trees([f.main,{...f.row,id:'other::'+f.row.path}]),
+    ()=>f.trees([f.main,{...f.row,identity:{...f.row.identity,executionHostId:'remote'}}]),
+    ()=>f.trees([f.main,{...f.row,hostId:'remote'}]),
+    ()=>f.trees([{...f.main,isArchived:true},f.row]),
+  ];
+  for (const mutate of denied) {
+    f.aliasOnly();
+    mutate();
+    await assert.rejects(read(),mutate.toString());
+  }
+  f.aliasOnly();
+  f.write('missing',{code:'runtime_unavailable',message:'repo_not_found'});
+  const trace=await f.hold();
+  assert.equal(trace,'LW');
+  f.aliasOnly();
+  f.register([p,{...p,hostId:'remote',id:'remote'}],{offlineHosts:['remote']});
+  assert.equal((await read()).length,2);
+  assert.equal(await f.poll(),'LWPAHWPAHLS55R');
+  f.verify(0,5,1);
+  assert.equal(f.binding(),null);
+});
+
+for (const mode of ['lead','merged']) test(mode+' repeats alias checks at dispatch and holds changes until recovery',async t=>{
+  const f=await fixture(t,mode,true,false);
+  const other=path.join(path.dirname(f.repo),'other');
+  execFileSync('git',['init','-qb','main',other]);
+  const p=f.projectRow;
+  const flips=[
+    ()=>f.link('missing'), ()=>f.link('other'), ()=>f.register([p],{truncated:true}),
+    ()=>f.register([p,{...p,id:'other'}]), ()=>f.register([{...p,hostId:'remote'}]),
+    ()=>f.register([{...p,id:'other'}]), ()=>f.trees([f.main,f.row],{truncated:true}),
+    ()=>f.trees([f.main,{...f.row,hostId:'remote'}]),
+    ()=>f.trees([f.main,{...f.row,repoId:'other'}]),
+    ()=>f.trees([f.main,{...f.row,path:other}]),
+  ];
+  const status={sessionId:'native',state:'done'};
+  for(const mutate of flips){
+    f.aliasOnly();
+    await f.hold({fields:done,host(n){ if(n===1) mutate(); return [status]; }},mutate.toString());
+    assert.equal(f.binding(),null);
+  }
+  f.aliasOnly();
+  await f.hold({fields:done,host(n){if(n===2) f.link('other'); return [status];}});
+  f.aliasOnly();
+  await f.hold({fields:done,workspaces:n=>({workspaces:[{...f.workspace,projectId:n===1?'repo':'other'}]})});
+  await f.reopen();
+  assert.equal(await f.poll({fields:done}),'LWPAHWPAHLS55R');
+  f.verify(0,5,1);
+  assert.equal(await f.poll(),'');
+  assert.equal(f.binding(),null);
+});
+
+for(const preset of [false,true]) test('backup revalidates the actual recipient before send, bound='+preset,async t=>{
+  const f=await fixture(t,'lead',true,preset,true);
+  const before=f.binding();
+  const base={fields:done,host:()=>[idle]};
+  for(const state of ['working','waiting','blocked']) {
+    await f.hold({...base,host:n=>[n===1?idle:{...idle,state}]});
+    await f.hold({...base,host(n){
+      if(n===2) f.inventory([f.detail({state})]);
+      return [idle];
+    }});
+  }
+  for(const change of [
+    ()=>[], ()=>[idle,idle], ()=>[{...idle,sessionId:'wrong'}], ()=>{throw Error('read failed');},
+    ()=>({agents:[idle],truncated:true}),
+    ()=>{f.inventory([],false);return [idle];},
+    ()=>{f.inventory([f.detail(done)],true);return [idle];},
+    ()=>{f.change({stagedTargetSelection:{agent:'other'}});return [idle];},
+    ()=>{f.inventory([f.detail({...done,paneKey:'next'})]);return [idle];},
+  ]) {
+    await f.hold({...base,host:n=>n===1?[idle]:change()});
+    f.change();
+  }
+  await f.hold({...base,workspaces:n=>({workspaces:[f.workspace],truncated:n===2})});
+  await f.hold({...base,workspaces:n=>({workspaces:n===1?[f.workspace]:[]})});
+  await f.hold({...base,host(n){
+    if(n===2) f.records.prepare('INSERT INTO agent_session_tabs VALUES (?,?)').run('original','tab');
+    return [idle];
+  }});
+  f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='original'").run();
+  f.aliasOnly();
+  assert.equal(await f.poll(base),'LWPAHWPAHLS55R');
+  f.verify(0,5,1);
+  f.replay();
+  await f.reopen();
+  assert.equal(await f.poll(base),'');
+  assert.equal(f.binding(),before);
+});
+
+for (const mode of ['lead','merged','backup']) test('slow live read never relaxes delivery, then recovers: '+mode,async t=>{
+  const fallback=mode==='backup';
+  const f=await fixture(t,fallback?'lead':mode,true,false,fallback);
+  f.aliasOnly();
+  const fields=fallback?done:monitoring;
+  const start=performance.now();
+  const calls=await f.hold({fields,async host(n) {
+    if(n===2) await new Promise(resolve=>setTimeout(resolve,2600));
+    return [{sessionId:fallback?'second':'native',state:fields.state,stateStartedAt:Date.now()}];
+  }});
+  observation(t,f,'slow '+mode,calls,start);
+  assert.ok(performance.now()-start>=2500);
+  assert.equal(calls,'LWPAHWPAHL');
+  const retry=performance.now(), sent=await f.poll({fields});
+  observation(t,f,'retry '+mode,sent,retry);
+  assert.equal(sent,'LWPAHWPAHLS55R');
+  f.verify(0,5,1);
+  assert.equal(await f.poll({fields}),'');
+  assert.equal(f.binding(),null);
+});
+
+test('worker project inventory is independent on each pass and cannot fail over to a stale CLI list',async t=>{
+  const f=await fixture(t,'lead',true,false,true);
+  f.aliasOnly();
+  const complete={projects:[f.projectRow],truncated:false};
+  const read=()=>complete;
+  const fields=done;
+  for (const fail of [
+    ()=>{ throw Error('unavailable'); }, ()=>({...complete,truncated:true}),
+    ()=>({projects:[f.projectRow,{...f.projectRow,id:'duplicate'}]}),
+    ()=>({projects:[{...f.projectRow,id:'other'}]}), ()=>({projects:[]}),
+  ]) {
+    let n=0;
+    assert.equal(await f.hold({fields,projects:()=>++n===1?complete:fail()}),'LWAHW');
+    assert.equal(n,2);
+  }
+  const roleFile=path.join(f.workspace.path,'.agent-role');
+  const prior=fs.readFileSync(roleFile);
+  try {
+    await f.hold({fields,projects:read,host(n){
+      if(n===2) fs.writeFileSync(roleFile,'pm');
+      return [idle];
+    }});
+  } finally { fs.writeFileSync(roleFile,prior); }
+  let count=0;
+  const start=performance.now();
+  const calls=await f.poll({fields,projects:()=>{count++;return complete;}});
+  observation(t,f,'worker project.list reads '+count,calls,start);
+  assert.equal(calls,'LWAHWAHLS55R');
+  assert.equal(count,2);
+  f.verify(0,5,1);
+  assert.equal(f.binding(),null);
+  assert.equal(await f.poll({fields}),'');
 });

@@ -114,7 +114,7 @@ if (a[0] === 'skill') {
   fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(['launch',a[a.indexOf('--prompt')+1]])+'\\n');
   process.stdout.write(JSON.stringify({ok:true,result:{sessionId:'R'}}));
 } else if (a[0] === 'agent' && a[1] === 'list') {
-  process.stdout.write(JSON.stringify({ok:true,result:{agents:[]}}));
+  process.stdout.write(JSON.stringify({ok:true,result:{agents:state.chats || []}}));
 } else if (a[0] === 'orchestration' && a[1] === 'send') {
   fs.appendFileSync(${JSON.stringify(log)},JSON.stringify([a[a.indexOf('--to')+1],a[a.indexOf('--body')+1]])+'\\n');
   process.stdout.write(a.some(s=>s.includes('no-receipt')) ? '{}' : JSON.stringify({ok:true,result:{id:'stored'}}));
@@ -124,14 +124,28 @@ if (a[0] === 'skill') {
   env.EGO_BROWSER_COMMAND = cli;
   Object.assign(process.env, env);
   const logs = [];
-  const tick = () => maybeAutoWakeOnNewEvents({ host: { has: () => false },
+  // Simulate the actual remaining chat after an original tab disappears.
+  // No matching host evidence means the fallback must remain queued.
+  const host = {has:()=>false};
+  async function availableLead(id) {
+    const worktreeId='repo::'+wt.lead;
+    const chat={kind:'chat',hostId:'local',orcaSessionId:id,worktreeId,state:'done',
+      updatedAt:Date.now(),agent:id==='A'?'codex':'antigravity'};
+    fs.writeFileSync(layoutFile,JSON.stringify({...readLayout(),chats:[chat]}));
+    await updateMemberProfile({projectId,role:'lead',orcaWorkspaceId:worktreeId,env});
+    host.has=name=>['workspace.list','agents.list'].includes(name);
+    host.call=async name=>name==='workspace.list'
+      ? {workspaces:[{id:worktreeId,hostId:'local',path:wt.lead,kind:'worktree',projectId:'repo'}]}
+      : {agents:[{sessionId:'native-'+id,state:'done'}]};
+  }
+  const tick = () => maybeAutoWakeOnNewEvents({ host,
     panels: { post() {} }, log(s) {
       logs.push(s);
       if (/error|failed/.test(s) && !s.startsWith('[worktree-layout]')) throw new Error(s);
     } }, { autoWakeOnHandoff: true });
   const sent = () => fs.existsSync(log) ? fs.readFileSync(log,'utf8').trim().split('\n').map(JSON.parse) : [];
   await updateMemberProfile({ projectId, env, role: 'lead', webChatUrl: web });
-  return { env, db, orca, projectId, wt, call, epic, create, sent, tick, readLayout, logs };
+  return { env, db, orca, projectId, wt, call, epic, create, sent, tick, readLayout, logs, availableLead };
 }
 
 test('A, B and the Web Lead own separate routes without rebinding or leaking across projects', async t => {
@@ -171,7 +185,7 @@ test('A, B and the Web Lead own separate routes without rebinding or leaking acr
 });
 
 test('worker delivers each addressed report once, even when another channel is configured or a tab closes', async t => {
-  const { env, db, orca, projectId, epic, call, sent, tick } = await fixture(t);
+  const { env, db, orca, projectId, epic, call, sent, tick, availableLead } = await fixture(t);
   const a = await epic('A'), b = await epic('B');
   await updateMemberProfile({ projectId, role: 'lead', chatChannel: 'web_ego', env });
   await tick();
@@ -188,6 +202,10 @@ test('worker delivers each addressed report once, even when another channel is c
   assert.doesNotMatch(mail[1][1], /only-one/);
   orca.exec("DELETE FROM agent_session_tabs WHERE session_id='A'");
   await report(a, 'fallback');
+  await tick();
+  assert.equal(sent().length,2);
+  assert.equal(listQueuedDeliveries(db,'lead')[0].attempts,0);
+  await availableLead('B');
   await tick();
   assert.equal(sent()[2][0], 'orca_session_id:B');
   orca.exec("DELETE FROM agent_session_tabs WHERE session_id='B'");
@@ -378,13 +396,14 @@ test('upgrading a v4 outbox preserves undelivered mail and skips historical comp
 });
 
 test('deleted tab and missing web space fall back in project order, uncertain sends are held', async t => {
-  const { db, orca, epic, tick, call, sent, env } = await fixture(t);
+  const { db, orca, epic, tick, call, sent, env, availableLead } = await fixture(t);
   const a = await epic('A');
   const w = await epic(null, { env:{ ...env,TEAM_HUB_WEB_LEAD:'1' } });
   const b = await epic('B');
   await tick();
   orca.exec("DELETE FROM agent_session_tabs WHERE session_id='B'; DELETE FROM agent_session_records WHERE session_id='B'");
   const report = (epicId, message) => notifyRole(call('pm',{targetRole:'lead',epicId,message}));
+  await availableLead('A');
   await report(b,'from deleted B');
   await tick();
   assert.equal(sent().length,1);

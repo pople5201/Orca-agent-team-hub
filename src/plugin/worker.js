@@ -10,7 +10,9 @@ import {
   inspectRunningMcpProcesses,
   launchAgentViaOrcaCli,
   listLiveOrcaAgentsViaCli,
-  listOrcaProjectWorktrees,
+  completeLocalInventory,
+  inspectOrcaProjectWorktrees,
+  registrationCurrent,
   readOrcaSessionHistoryViaCli,
   removeOrcaWorktree,
   restartStaleMcpProcesses,
@@ -313,10 +315,10 @@ async function listOrcaWorkspaces(orca, { complete = false } = {}) {
   if (!orca.host.has('workspace.list')) return [];
   try {
     const res = await orca.host.call('workspace.list', {});
-    if (complete && (res?.truncated || !Array.isArray(res?.workspaces))) return [];
+    if (complete && (!completeLocalInventory(res) || !Array.isArray(res?.workspaces))) return [];
     return res?.workspaces || [];
   } catch (err) {
-    orca.log(`workspace.list failed: ${err.message}`);
+    if (!complete) orca.log(`workspace.list failed: ${err.message}`);
     return [];
   }
 }
@@ -889,21 +891,32 @@ async function launchMemberSession(
   }
 }
 
+function registeredOwnerTree(projectId, member) {
+  try {
+    const project = readRegistry().projects[projectId];
+    const root = project.repo_root;
+    const dir = fs.realpathSync(member.worktree_path);
+    const location = resolveProjectLocation(dir);
+    const roleFile = path.join(dir, '.agent-role');
+    if (location.projectId !== projectId || location.repoRoot !== root || location.worktreeRoot !== dir ||
+        project.worktrees?.[member.role] !== dir || project.git_common_dir !== location.gitCommonDir ||
+        !fs.lstatSync(roleFile).isFile() || fs.readFileSync(roleFile,'utf8').trim() !== member.role) return null;
+    return { root, dir };
+  } catch { return null; }
+}
+
 // A host identity and an agent worktree ID are different namespaces. Join
 // them through a unique row from this repository, never a path-only fallback.
 async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
   const saved = member.orca_workspace_id;
   if (!orca.host.has('workspace.list')) {
     // Legacy headless delivery still requires an independently verified open tab.
-    return saved ? null : { workspaceId: null, worktreeId: null };
+    return saved || orca.host.has('agents.list') ? null : { workspaceId: null, worktreeId: null };
   }
   try {
-    const project = readRegistry().projects[projectId];
-    const root = project.repo_root;
-    const dir = fs.realpathSync(member.worktree_path);
-    const location = resolveProjectLocation(dir);
-    if (location.projectId !== projectId || location.repoRoot !== root || location.worktreeRoot !== dir ||
-        project.worktrees?.[member.role] !== dir || project.git_common_dir !== location.gitCommonDir) return null;
+    const registered = registeredOwnerTree(projectId, member);
+    if (!registered) return null;
+    const { root, dir } = registered;
 
     // A newly provisioned team's profile may have only a chat binding. Resolve
     // both IDs for this attempt without writing a guessed or stale binding.
@@ -918,9 +931,18 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
     if (identity && !workspaceId.startsWith('identity:wt2:local:')) return null;
     // Keep the pre-bound legacy single-ID path. Empty profiles always need
     // the repository inventory, even when the identifiers look identical.
-    if (!identity && saved) return { workspaceId, worktreeId: workspaceId };
+    if (!identity && saved) {
+      const prefix = workspaceId.split('::')[0];
+      if (workspaceId.includes('::') && prefix !== 'local' && workspace.projectId && prefix !== workspace.projectId) return null;
+      return { workspaceId, worktreeId: workspaceId,
+        evidence: JSON.stringify([workspace.projectId, workspace.hostId, workspace.kind]) };
+    }
 
-    const inventory = await listOrcaProjectWorktrees({ repoPath: root });
+    const listProjects = orca.host.has('project.list') ? () => orca.host.call('project.list', {}) : null;
+    const { worktrees: inventory, source } = await inspectOrcaProjectWorktrees({
+      repoPath: root, listProjects, expectedProjectId: workspace.projectId ?? null,
+    });
+    if (source && workspace.hostId !== 'local') return null;
     const matchesId = w => identity ? 'identity:' + w.identity?.key === workspaceId : w.id === workspaceId;
     const rows = inventory.filter(w => matchesId(w) || canonPath(w.path) === dir);
     const [tree] = rows;
@@ -929,7 +951,9 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
         tree.isArchived || tree.isMainWorktree ||
         [tree.hostId, tree.identity?.hostId, tree.identity?.executionHostId].some(id => id && id !== 'local') ||
         (tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return null;
-    return { workspaceId, worktreeId: tree.id };
+    return { workspaceId, worktreeId: tree.id, source,
+      evidence: JSON.stringify([workspace.projectId, workspace.hostId, workspace.kind, tree.repoId,
+        tree.identity?.key, tree.path, source]) };
   } catch {
     return null;
   }
@@ -965,7 +989,7 @@ async function inspectWorkspaceLiveSessions(orca, workspaceId, boundSessionId = 
     const chatSession = sorted.find((a) => a.orcaSessionId);
     return {
       queriedAt,
-      failed: Boolean(res?.truncated) || !Array.isArray(res?.agents),
+      failed: !completeLocalInventory(res) || !Array.isArray(res?.agents),
       busy,
       primaryBusy,
       sessionId: primaryAgent?.orcaSessionId || chatSession?.orcaSessionId || null,
@@ -1032,7 +1056,7 @@ export async function deliverCoalescedBundleForRole(
   orca,
   { db, projectId, projectName, role, bundle, focus = false, loadChats = listLiveOrcaAgentsViaCli, skip = [] }
 ) {
-  const candidate = (role === 'lead' && bundle.target_session_id && !bundle.target_session_id.startsWith('web:')) ||
+  const candidate = role === 'lead' ||
     (role === 'pm' && isMergedPmGovernance(db));
   const reportRows = candidate ? listQueuedDeliveries(db, role)
     .filter(r => bundle.ids.includes(r.id) && isOwnerReport(db, r)) : [];
@@ -1047,14 +1071,17 @@ export async function deliverCoalescedBundleForRole(
   if (!member.enabled) return { woken: false, via: 'disabled', role };
   const address = requested || (role === 'pm' && member.merged_governance && member.chat_channel === 'orca'
     ? member.orca_chat_session_id : null);
-  const checkOwner = Boolean(reportRows.length && address && !isManual);
-  if (checkOwner && bundle.target_session_id && bundle.target_session_id !== address) {
+  const checkOwner = Boolean(reportRows.length && !isManual && (address || member.chat_channel === 'orca'));
+  if (checkOwner && ((!address && !member.orca_chat_session_id) ||
+      (bundle.target_session_id && bundle.target_session_id !== address))) {
     return { woken: false, via: 'queued_after_rebind', role };
   }
   const pick = (chats) => selectLead({ member, requested, recent: recentLeads(db), chats, skip, checkOwner });
   const started = resolved.started ?? Date.now();
-  const initial = checkOwner ? await loadChats({ forDelivery: true }) : null;
-  if (checkOwner && !initial) return { woken: false, via: 'queued_for_inventory', role };
+  const explicitWeb = requested?.startsWith('web:') && requested === webAddress(member.web_chat_url) &&
+    !skip.includes(requested);
+  const initial = checkOwner && !explicitWeb ? await loadChats({ forDelivery: true }) : null;
+  if (checkOwner && !explicitWeb && !initial) return { woken: false, via: 'queued_for_inventory', role };
   const route = requested && !isManual ? pick(initial || await loadChats()) : null;
   if (requested && !isManual && !route) {
     await notifyHumanOnce(orca, 'no-lead:' + projectId, {
@@ -1241,17 +1268,19 @@ export async function deliverCoalescedBundleForRole(
   }
 
   const boundSessionId = route?.id || member.orca_chat_session_id || null;
-  const owner = checkOwner && address === boundSessionId;
+  // A fallback must prove the same things as the original recipient. Only
+  // the exact original address is eligible for the monitoring exception.
+  const allowMonitoring = checkOwner && address === boundSessionId;
   const observe = (chats, live, record, binding) => ownerDeliveryEvidence({
-    member, id: boundSessionId, record, chats, live, ...binding, started,
+    member, id: boundSessionId, record, chats, live, ...binding, started, allowMonitoring,
   });
-  const original = owner ? readOrcaChat(boundSessionId)?.record : null;
-  const binding = owner ? await ownerWorkspace(orca, projectId, member, resolved.workspaces) : resolved;
+  const original = checkOwner ? readOrcaChat(boundSessionId)?.record : null;
+  const binding = checkOwner ? await ownerWorkspace(orca, projectId, member, resolved.workspaces) : resolved;
   if (!binding) return { woken: false, via: 'queued_for_inventory', role };
   const live = await inspectWorkspaceLiveSessions(orca, binding.workspaceId, boundSessionId);
-  const first = owner ? observe(initial, live, original, binding) : null;
-  if (owner && !first) return { woken: false, via: 'queued_for_inventory', role };
-  if (!owner && (route ? live.primaryBusy : live.busy)) {
+  const first = checkOwner ? observe(initial, live, original, binding) : null;
+  if (checkOwner && !first) return { woken: false, via: 'queued_for_inventory', role };
+  if (!checkOwner && (route ? live.primaryBusy : live.busy)) {
     return { woken: false, via: 'queued_while_working', role, label, queued_count: bundle.count };
   }
 
@@ -1314,11 +1343,12 @@ export async function deliverCoalescedBundleForRole(
       });
     }
 
-    if (owner) {
+    if (checkOwner) {
       // After all waits (including drift alerts), read the host then the CLI
       // again. No asynchronous work between the final checks and dispatch.
       const currentTree = await ownerWorkspace(orca, projectId, member);
-      if (!currentTree || currentTree.workspaceId !== binding.workspaceId || currentTree.worktreeId !== binding.worktreeId) {
+      if (!currentTree || currentTree.workspaceId !== binding.workspaceId || currentTree.worktreeId !== binding.worktreeId ||
+          currentTree.evidence !== binding.evidence) {
         return { woken: false, via: 'queued_for_inventory', role, label, queued_count: bundle.count };
       }
       const current = await inspectWorkspaceLiveSessions(orca, currentTree.workspaceId, boundSessionId);
@@ -1326,7 +1356,8 @@ export async function deliverCoalescedBundleForRole(
       const last = fresh && observe(fresh, current, readOrcaChat(boundSessionId)?.record, currentTree);
       const profile = db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
       const selected = last && route ? pick(fresh) : null;
-      if (!last || last.identity !== first.identity ||
+      if (!last || last.identity !== first.identity || !registrationCurrent(currentTree.source) ||
+          (currentTree.workspaceId && !registeredOwnerTree(projectId, member)) ||
           !profile?.enabled || profile.manual_only || profile.chat_channel !== member.chat_channel ||
           canonPath(profile.worktree_path) !== canonPath(resolved.path) ||
           profile.orca_workspace_id !== member.orca_workspace_id ||
