@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { closeAllDbs, getProjectDbById, runImmediateTransaction } from '../src/core/db.js';
-import { bindPrimaryChatSession, ensureOnDemandMember, ensureRetroMember, provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
+import { addGitMemberToProject, bindPrimaryChatSession, ensureOnDemandMember, ensureRetroMember, provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
 import { arbitrateTask, claimTask, coalesceQueuedDeliveriesForRole, compactTeamStatusForMcp,
   createTask, enqueuePendingDelivery, getTeamStatus, listQueuedDeliveries, manageEpic, mergeTask,
   notifyRole, pruneObsoleteQueuedDeliveries, recordDecision, resolveHumanDecision, reviewTask, submitTask } from '../src/core/engine.js';
@@ -556,6 +556,8 @@ test('delegation: legacy plans distinguish a self-assignment from prohibitions a
   const f = await fixture(t, 'core_team');
   for (const [spec, expected] of [
     ['lead 在独立分支 design/purchase-ui 亲自制作并验证可运行的前台设计候选，独占该分支 web 的 Vue 和样式，禁止重复写入。', true],
+    ['lead 在独立分支 `design/purchase-ui` 亲自制作并验证可运行的前台设计候选。', true],
+    ['举例：lead 在独立分支 `design/purchase-ui` 亲自制作。', false],
     ['lead 在独立分支亲自制作并验证可运行的前台设计候选。', true],
     ['禁止负责人亲自制作', false],
     ['负责人亲看原稿', false],
@@ -649,6 +651,141 @@ test('delegation: baseline excludes old dirty work, flags extra work with zero o
   assert.ok(msg.governance_warnings.some(item => item.code === 'NO_EXECUTION'));
   const result = await humanReviewEpic({ env:f.env, projectId:f.projectId, epicId, verdict:'approve', finalCommitSha:'a1234567' });
   assert.deepEqual(result.governance_warnings.map(item => item.code), ['NO_EXECUTION','UNASSIGNED_CHANGE']);
+});
+
+async function warningCodes(f, epicId) {
+  const status = await rpc(f, 'pm', 'team_status', { epic_id: epicId });
+  return status.governance_warnings.map(w => w.code);
+}
+
+function approveFixtureTask(f, id) {
+  const vote = f.db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:' + id);
+  ownerChoice(f.db, vote.id, APPROVE);
+}
+
+for (const title of ['为订单页开发只读视图', '实现只读看板', '验证并修复首页布局', '开发订单视图', '实现管理看板']) {
+  test('delegation rework: protected code through a real merge — ' + title, async t => {
+    const f = await fixture(t, 'core_team');
+    const reviewer = await addGitMemberToProject({ projectId:f.projectId, role:'qa_review', env:f.env });
+    f.wt.qa_review = reviewer.member.worktree_path;
+    const epicId = await f.epic('A', { goal:'开发页面' });
+    const task = await f.create(epicId, {
+      assigneeRole:'general_dev', title, decisionScope:'global_rules', deliveryKind:'code', fileScope:['src/**'],
+    });
+    approveFixtureTask(f, task.id);
+    const dev = f.wt.general_dev;
+    fs.mkdirSync(path.join(dev, 'src'));
+    fs.writeFileSync(path.join(dev, 'src/home.js'), 'export const readOnly = true;\n');
+    gitAt(dev, 'add', 'src/home.js');
+    gitAt(dev, 'commit', '-qm', title);
+    const sha = gitAt(dev, 'rev-parse', 'HEAD');
+    await deliver(f, task, { commitSha:sha, branchName:'team/general_dev' });
+    const submitted = await warningCodes(f, epicId);
+    await rpc(f, 'qa_review', 'task_review', {
+      task_id:task.id, mode:'cross_review', verdict:'LGTM', review_notes:'verified ' + sha,
+    });
+    const reviewed = await warningCodes(f, epicId);
+    await rpc(f, 'pm', 'task_review', { task_id:task.id, mode:'pm_gate', verdict:'approve', review_notes:'verified' });
+    gitAt(f.wt.pm, 'merge', '-q', '--no-ff', '--no-edit', sha);
+    assert.equal(gitAt(f.wt.pm, 'rev-parse', 'HEAD^{tree}'), gitAt(dev, 'rev-parse', 'HEAD^{tree}'));
+    const mergeSha = gitAt(f.wt.pm, 'rev-parse', 'HEAD');
+    await rpc(f, 'pm', 'task_merge', { task_id:task.id, merge_commit_sha:mergeSha });
+    const merged = await warningCodes(f, epicId);
+    const final = await rpc(f, 'lead', 'epic_manage', {
+      action:'finalize_review', epic_id:epicId, verdict:'approve', final_commit_sha:mergeSha,
+    });
+    assert.deepEqual({ submitted, reviewed, merged, final:final.governance_warnings.map(w => w.code) },
+      { submitted:['CROSS_REVIEW'], reviewed:[], merged:[], final:[] });
+  });
+}
+
+test('delegation rework: reviewing a design or implementation does not request production', async t => {
+  const f = await fixture(t, 'core_team');
+  for (const [title, goal, archSpec] of [
+    ['首页设计稿评审', '复验页面实现', '仅评审，负责人亲看原稿'],
+    ['设计稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
+    ['原稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
+    ['复核设计稿', '评审现有实现', '禁止开发页面。举例：实现新版首页。禁止负责人亲自制作。'],
+  ]) {
+    const epicId = await f.epic('A', { title, goal, archSpec });
+    const audit = await f.create(epicId, { title:'只读复核报告', assigneeRole:'qa_review', deliveryKind:'artifact' });
+    await deliver(f, audit, { artifactRefs:['report.md'] });
+    await accept(f, audit);
+    const status = await rpc(f, 'lead', 'team_status', { epic_id:epicId });
+    assert.equal(status.epics[0].status, 'READY_FOR_LEAD');
+    const final = await rpc(f, 'lead', 'epic_manage', {
+      action:'finalize_review', epic_id:epicId, verdict:'approve', note:'已完成评审',
+    });
+    assert.deepEqual([status.governance_warnings, final.governance_warnings], [[], []], title);
+  }
+});
+
+test('delegation rework: a review clause neither grants nor cancels a separate delivery claim', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A', { goal:'实现新版首页' });
+  await f.create(epicId, { title:'只读复核', assigneeRole:'qa_review', deliveryKind:'artifact' });
+  for (const [message, expected] of [
+    ['已完成评审', []],
+    ['已核查页面实现', []],
+    ['已完成设计稿评审，尚未完成开发', []],
+    ['例如：已完成开发并交付代码', []],
+    ['已完成开发并交付代码', ['NO_EXECUTION']],
+    ['已完成评审，已完成开发并交付代码', ['NO_EXECUTION']],
+    ['已核查并已完成开发交付代码', ['NO_EXECUTION']],
+    ['已完成开发并交付代码，已完成评审', ['NO_EXECUTION']],
+  ]) {
+    const result = await rpc(f, 'pm', 'notify_role', { epic_id:epicId, target_role:'lead', message });
+    assert.deepEqual(result.governance_warnings.map(w => w.code), expected, message);
+    assert.deepEqual(await warningCodes(f, epicId), expected, message);
+  }
+});
+
+test('delegation rework: a qa_audit report cannot fulfill implementation required only by the specification', async t => {
+  const f = await fixture(t, 'software_dev');
+  const epicId = await f.epic('A', { title:'首页', goal:'首页布局', archSpec:'执行岗负责编码并交付代码。' });
+  const task = await f.create(epicId, {
+    assigneeRole:'qa_audit', title:'审核配置变更', deliveryKind:'artifact', fileScope:['**'],
+  });
+  await deliver(f, task, { artifactRefs:['review.md'] });
+  await accept(f, task);
+  assert.deepEqual(await warningCodes(f, epicId), ['MISSING_TASK']);
+  fs.writeFileSync(path.join(f.wt.pm, 'extra.yaml'), 'added: true');
+  assert.deepEqual(await warningCodes(f, epicId), ['MISSING_TASK', 'UNASSIGNED_CHANGE']);
+});
+
+test('delegation rework: protected non-code execution requires independent review', async t => {
+  const f = await fixture(t);
+  const epicId = await f.epic('A');
+  const report = await f.create(epicId, {
+    title:'线上售价调研报告', decisionScope:'pricing', deliveryKind:'artifact', fileScope:['research.md'],
+  });
+  approveFixtureTask(f, report.id);
+  await deliver(f, report, { artifactRefs:['research.md'] });
+  assert.deepEqual(await warningCodes(f, epicId), []);
+  await accept(f, report);
+  const task = await f.create(epicId, {
+    title:'价格表生效', description:'按已通过的范围调整线上售价并交付回执',
+    decisionScope:'pricing', deliveryKind:'artifact', fileScope:['confirmation.json'],
+  });
+  approveFixtureTask(f, task.id);
+  await deliver(f, task, { artifactRefs:['confirmation.json'] });
+  assert.deepEqual(await warningCodes(f, epicId), ['CROSS_REVIEW']);
+  await rpc(f, 'fact_check', 'task_review', {
+    task_id:task.id, mode:'cross_review', verdict:'LGTM', review_notes:'checked current receipt',
+  });
+  await accept(f, task);
+  assert.deepEqual(await warningCodes(f, epicId), []);
+});
+
+test('delegation rework: quoted branch identifies the right Epic in a concurrent project', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A', { archSpec:'lead 在独立分支 `design/purchase-ui` 亲自制作并验证可运行的前台设计候选。' });
+  await f.epic('B', { archSpec:'在专用分支 design/other 复验页面' });
+  gitAt(f.wt.lead, 'switch', '-qc', 'design/purchase-ui');
+  fs.writeFileSync(path.join(f.wt.lead, 'candidate.vue'), 'new');
+  const status = await rpc(f, 'lead', 'team_status', {});
+  assert.deepEqual(status.governance_warnings.map(w => [w.epic_id, w.code]),
+    [[epicId, 'SOLO_PLAN'], [epicId, 'UNASSIGNED_CHANGE']]);
 });
 
 test('delegation: a scoped owner quote applies to one Epic and leaves protected gates intact', async t => {

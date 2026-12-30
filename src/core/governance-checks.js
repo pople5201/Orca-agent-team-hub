@@ -4,17 +4,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveProjectLocation, runImmediateTransaction } from './db.js';
 import { held } from './governance.js';
+import { isWorkerRole } from './identity.js';
 
 // Advice only. No watcher, new permissions, automatic dispatch or edits to past events.
-const reviewOnly = /只读|仅审|核查报告|评审报告|审计报告|审查清单|验收清单|review.only|read.only/i;
-const reviewRequest = /^(?:请|仅|只|先|本次|负责人|亲自|独立|\s)*(?:看看|好好看|查看|评审|审查|复现|核查|核对|检查|验证|分析|诊断|审计|调查|复核|复验|终审|评估|讨论|解释|查原因|测试)/;
-const implementation = /(?:实施|开发|实现|编码|编写代码|编程|修改代码|交付代码|制作|改稿|重画|出稿|批量配置|批量修改|批量改|配置变更|设计成稿|设计原稿|设计稿|写代码|落地)/;
+const reviewRoles = new Set(['retro', 'qa_review', 'qa_audit', 'architecture_review', 'fact_check']);
+const reviewRequest = /^(?:请|仅|只|先|本次|负责人|亲自|独立|只读|已经?|完成|\s)*(?:看看|好好看|查看|评审|审核|审查|跨审|复现|核查|核对|检查|验证|分析|诊断|审计|调查|调研|复核|复验|终审|评估|讨论|解释|查原因|取证|测试)/;
+const reviewResult = /(?:评审|审查|复核|审核|核查|审计|调研|分析)(?:报告|清单|意见|结果)?$|验收(?:报告|清单)$|^(?:仅审|只读$|review[ -]only|read[ -]only)/i;
+const implementation = /实施|开发|实现|编码|写代码|编程|修改代码|交付代码|提交代码|制作|改稿|重画|出稿|批量配置|批量修改|批量改|配置变更|修复|落地|调价|调整线上售价|交付设计稿/;
 const solo = /(?:总?负责人|总控|\blead\b|\bpm\b)\s*(?:在(?:独立|专用)?分支(?:\s+[\w./-]+)?上?\s*)?(?:本人|亲自|自己|独自|独立|独占|单独|包揽|负责|直接|全程|一人|自行|完成|来){1,5}(?:编码|开发|实现|实施|编写代码|写代码|修改代码|制作|改稿|出稿|批量配置|重画)/i;
-const done = /(?:已经?|完成了?)(?:全部|直接|独立|亲自|自行|成功|实现并|开发并|验收并|\s){0,6}(?:完成|编码|实现|开发|实施|修改代码|提交代码|交付|制作|改稿|出稿|批量配置|验收|集成|上线|发布)/;
-const notAnAction = /禁止|不(?:得|许|能|要|允许|可|应|代|由)|避免|防止|严禁|未(?:经|完成)|尚未|如果|假设|例如|反例|测试用例|是否|[?？]/;
-const scopes = (value) => Array.isArray(value) ? value : [];
-const split = text => String(text || '').split(/[。，,；;\n]/);
-const hasAction = (text, rule) => split(text).some(line => !notAnAction.test(line) && rule.test(line));
+const done = /(?:已经?|完成了?)(?:全部|直接|独立|亲自|自行|成功|实现并|开发并|验收并|\s){0,6}(?:完成|编码|实现|开发|实施|修改代码|提交代码|交付|制作|改稿|出稿|批量配置|修复|验收|集成|上线|发布)/;
+const notAnAction = /禁止|不(?:得|许|能|要|允许|可|应|代|由|改稿|实施|开发|制作|实现|编码|写代码|做实现)|无需|避免|防止|严禁|未(?:经|完成)|尚未|如果|假设|例如|举例|示例|反例|测试用例|是否|[?？]/;
+const scopes = value => Array.isArray(value) ? value : [];
+const normalizeBranches = text => String(text || '').replace(/`([\w./-]+)`/g, '$1');
+
+// Keep negation and examples local. A preceding review does not cancel a
+// second affirmative action, even when joined by 并 instead of punctuation.
+function actionClauses(text) {
+  return normalizeBranches(text).split(/[。，,；;\n]/)
+    .filter(line => !notAnAction.test(line))
+    .flatMap(line => line.split(/(?:并且?|然后|再)(?=已|完成|修复|开发|实现|制作|编码|修改|交付)/))
+    .map(line => line.trim()).filter(Boolean);
+}
+
+function isReview(text) {
+  return reviewRequest.test(text) || reviewResult.test(text);
+}
+
+function requestsWork(clause) {
+  return !isReview(clause) && implementation.test(clause);
+}
+
 const implementationFile = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|s[ac]ss|less|go|py|rb|java|kt|rs|swift|c|cc|cpp|h|hpp|php|cs|sql|sh|ps1|lua|dart|jsonc?|ya?ml|toml|ini|conf|properties|xml|svg|fig|sketch|psd|ai|png|jpe?g|webp|avif|pdf)$/i;
 
 function isImplementationPath(file) {
@@ -41,11 +60,24 @@ function exceptionScope(spec) {
 }
 
 function isExecution(t) {
-  if (held(t) || t.status === 'CANCELLED' || t.blocked_by?.length || ['lead','pm','retro'].includes(t.assignee_role)) return false;
-  if (reviewOnly.test(t.title) || reviewRequest.test(t.title) || /^(?:只读|仅审|read.only)/i.test(t.description)) return false;
-  if (/^(?:qa_review|architecture_review|fact_check)$/.test(t.assignee_role)) return false;
-  return t.delivery_kind === 'code' || implementation.test(t.title) ||
-    ['writer','ui_design','visual_design'].includes(t.assignee_role);
+  if (held(t) || t.status === 'CANCELLED' || t.blocked_by?.length) return false;
+  if (!isWorkerRole(t.assignee_role) || reviewRoles.has(t.assignee_role)) return false;
+
+  // A submitted implementation is stronger evidence than a word in its
+  // title ("只读视图"). Review reports still cannot cover source changes.
+  const title = actionClauses(t.title);
+  const work = title.some(requestsWork);
+  const reviewOnly = /^(?:只读(?:审查|核查|复核|评审)|仅审|仅评审|read[ -]only)/i;
+  if (!work && (reviewOnly.test(t.description) || title.some(line => reviewOnly.test(line)))) return false;
+  if (t.delivery_kind === 'code' && t.branch_name && t.commit_sha) {
+    const scope = scopes(t.file_scope);
+    const documentsOnly = scope.length > 0 && scope.every(file => /\.(?:md|txt|rst)$/i.test(file));
+    return work || !title.some(isReview) || !documentsOnly;
+  }
+  if (!work && title.some(isReview)) return false;
+  if (t.delivery_kind === 'code') return true;
+  const protectedDelivery = t.approval_state === 'approved' && scopes(t.evidence?.artifact_refs).length > 0;
+  return protectedDelivery || work || ['writer','ui_design','visual_design'].includes(t.assignee_role);
 }
 
 function needsCrossReview(task) {
@@ -198,23 +230,23 @@ function latestReport(db, id) {
 const remedy = '按最新业主决定暂停冲突写入、保留成果，交总控核实范围，正式派执行单，核对交付版本并独立验收后再终审。';
 
 function checkDelivery(epic, tasks, exception, message, finalizing, add) {
-  const spec = [epic.title, epic.goal, epic.arch_spec].join('\n');
-  const soloPlan = hasAction(spec, solo);
+  const plan = actionClauses([epic.title, epic.goal, epic.arch_spec].join('\n'));
+  const soloPlan = plan.some(line => solo.test(line));
   if (soloPlan && !exception.length && !tasks.length) {
     add('SOLO_PLAN', '立项指定负责人或总控独自实施。' + remedy);
   }
 
-  const delivery = hasAction(message, done) && !reviewOnly.test(message) &&
-    !/已(?:经|完成)?(?:跨审|评审|核查|审查|调查|分析|取证|复现)/.test(message);
-  const workGoal = [epic.goal, epic.title].some(line =>
-    !reviewOnly.test(line) && !reviewRequest.test(line) && hasAction(line, implementation));
-  const claimsWork = delivery && (implementation.test(message) || workGoal || soloPlan);
+  const workGoal = plan.some(requestsWork);
+  const deliveryClaims = actionClauses(message).filter(line => done.test(line) && !isReview(line));
+  const delivery = deliveryClaims.length > 0;
+  const claimsWork = delivery && (deliveryClaims.some(requestsWork) || workGoal || soloPlan);
+  const reviewPlan = !workGoal && plan.some(isReview);
   const finalSha = epic.final_commit_sha;
   const ready = finalizing || epic.status === 'READY_FOR_LEAD';
   const delivered = tasks.some(t => ['IN_REVIEW','APPROVED','MERGED'].includes(t.status) &&
     (!finalSha || t.delivery_kind === 'code'));
   if (!exception.length && !delivered) {
-    if (claimsWork || (finalSha && !reviewOnly.test(spec) && !reviewRequest.test(epic.goal))) {
+    if (claimsWork || (finalSha && !reviewPlan)) {
       add('NO_EXECUTION', '已有实施交付声明或最终提交号，缺少对应的执行岗交付。只读审查单不能代替实施单。' + remedy);
     } else if (ready && workGoal) {
       add('MISSING_TASK', '目标包含实施，终审前尚无对应的执行岗交付。' + remedy);
@@ -256,7 +288,7 @@ function worktreeChecks(db) {
         if (open.length > 1) {
           const candidates = open.filter(e => current.branch === e.integration_branch ||
             current.branch?.toUpperCase().match(/EPIC-\d+/)?.[0] === e.id ||
-            e.arch_spec?.match(/(?:独立|专用)分支\s+([\w./-]+)/)?.[1] === current.branch);
+            normalizeBranches(e.arch_spec).match(/(?:独立|专用)分支\s+([\w./-]+)/)?.[1] === current.branch);
           if (candidates.length !== 1 || candidates[0].id !== epic.id) continue;
         }
         const files = changedFiles(start[role], current).filter(file =>
