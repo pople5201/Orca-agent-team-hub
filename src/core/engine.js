@@ -275,9 +275,10 @@ export function enqueuePendingDelivery(
   }
   const row = { target_role:normRole, target_session_id:cleanTargetSession,
     trigger_event_id:triggerEventId, dedup_key:cleanDedup, created_at:nowIso };
-  const intent = occurrence(db,row);
-  if (intent?.silent) return { id:null, coalesced:true, recorded:true };
-  const prior = previousDelivery(db,row,intent);
+  const mergedPm = normRole === 'pm' && isMergedPmGovernance(db);
+  const intent = occurrence(db,row,mergedPm);
+  if (intent?.silent || superseded(db,intent)) return { id:null, coalesced:true, recorded:true };
+  const prior = previousDelivery(db,row,intent,mergedPm);
   if (prior) {
     // A manual summary can enrich an unsent automatic prompt. Never overwrite
     // an unknown receipt or turn a recorded result into another dispatch.
@@ -362,6 +363,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
   const rows = listQueuedDeliveries(db, targetRole);
   if (rows.length === 0) return { pruned_ids: [], kept_rows: [] };
 
+  const mergedPm = targetRole === 'pm' && isMergedPmGovernance(db);
   const taskStatusMap = new Map(
     db.prepare(`SELECT id, status, updated_at, approval_state, assignee_role FROM tasks`).all().map((t) => [t.id, t])
   );
@@ -383,9 +385,9 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     // Also cover pre-upgrade rows and web drains. Leave uncertain receipts
     // untouched until the original inbox has been checked.
     if (row.last_error === 'receipt_unknown') { keptRows.push(row); continue; }
-    const intent = occurrence(db,row);
-    let obsolete = Boolean(intent?.silent || superseded(db,intent) || previousDelivery(db,row,intent));
-    if (!obsolete && key.startsWith('notify:') && ['final','decision','blocker','result'].includes(intent?.kind)) {
+    const intent = occurrence(db,row,mergedPm);
+    let obsolete = Boolean(intent?.silent || superseded(db,intent) || previousDelivery(db,row,intent,mergedPm));
+    if (!obsolete && key.startsWith('notify:') && ['final','taskFinal','decision','blocker','result'].includes(intent?.kind)) {
       keptRows.push(row);
       continue;
     }
@@ -3480,6 +3482,19 @@ export async function arbitrateTask({
   return { identity, ...resolved };
 }
 
+// Only complete the event created in this transaction. A reused receipt
+// records a request but did not create another outbox item.
+function recordNoticeOutcome(db, eventId, delivery, mode) {
+  const disposition = !delivery?.id ? 'recorded' : delivery.coalesced ? 'coalesced' : 'queued';
+  const outcome = {
+    disposition, queued:disposition==='queued', coalesced:disposition==='coalesced',
+    delivery_mode:disposition==='queued' ? mode : disposition,
+  };
+  db.prepare("UPDATE events SET payload_json=json_patch(payload_json,?) WHERE id=? AND event_type='ROLE_NOTIFY_REQUESTED'")
+    .run(JSON.stringify(outcome),eventId);
+  return outcome;
+}
+
 function validateNotice(purpose,reasonKey) {
   if ((purpose != null && !PURPOSES.includes(purpose)) ||
       (reasonKey != null && (typeof reasonKey !== 'string' || !reasonKey.trim() || reasonKey.length > 128)) ||
@@ -3626,7 +3641,7 @@ export async function notifyRole({
       actorSource: identity.source,
       eventType: 'ROLE_NOTIFY_REQUESTED',
       payload: {
-        queued: !silent, recorded: true, purpose:kind, reason_key:reasonKey?.trim() || null,
+        recorded: true, purpose:kind, reason_key:reasonKey?.trim() || null,
         reply_to_event_id: replyToEventId, retro_batch_id: retroBatchId,
         ...(source ? { source_session_id: source } : {}),
         from_role: identity.role,
@@ -3637,7 +3652,6 @@ export async function notifyRole({
         urgent: Boolean(urgent),
         rotate_session: Boolean(rotateSession),
         target_manual_only: targetManual,
-        delivery_mode: silent ? 'recorded' : deliveryMode,
       },
       nowIso,
     });
@@ -3654,9 +3668,9 @@ export async function notifyRole({
     });
     touchHeartbeat(db, identity, { status: 'online', nowIso });
 
-    const disposition = silent || !delivery.id ? 'recorded' : delivery.coalesced ? 'coalesced' : 'queued';
+    const outcome = recordNoticeOutcome(db,eventId,delivery,deliveryMode);
     return {
-      event_id: eventId, purpose:kind, reason_key:reasonKey?.trim() || null, disposition,
+      event_id: eventId, purpose:kind, reason_key:reasonKey?.trim() || null, ...outcome,
       from_role: identity.role,
       target_role: effectiveTarget,
       rerouted_from: reroutedFrom,
@@ -3665,7 +3679,6 @@ export async function notifyRole({
       target_provisioned: Boolean(targetMember?.provisioned),
       target_worktree_path: targetMember?.worktree_path || null,
       target_manual_only: targetManual,
-      delivery_mode: disposition === 'queued' ? deliveryMode : disposition,
       epic_id: resolvedEpicId,
       task_id: taskId || null,
       message: cleanMsg,
@@ -3700,9 +3713,11 @@ export function enqueuePanelNotice(db, { role, note, subject, taskId, epicId, pu
   const kind = purposeOf({...payload,purpose},task,isMergedPmGovernance(db));
   const silent = journalOnly(kind,target);
   const eventId = recordEvent(db,{epicId:scopedEpic,taskId,actorRole:'human',actorSource:'orca_panel',
-    eventType:'ROLE_NOTIFY_REQUESTED', payload:{...payload,purpose:kind,recorded:true,queued:!silent},nowIso});
-  return silent ? {recorded:true} : enqueuePendingDelivery(db,{targetRole:target,targetSessionId:recipient,
+    eventType:'ROLE_NOTIFY_REQUESTED', payload:{...payload,purpose:kind,recorded:true},nowIso});
+  const delivery = silent ? {recorded:true} : enqueuePendingDelivery(db,{targetRole:target,targetSessionId:recipient,
     triggerEventId:eventId,dedupKey:'notify:'+eventId,subject,body:note,nowIso});
+  recordNoticeOutcome(db,eventId,delivery,isRoleManualOnly(db,target) ? 'human_desktop_notify_only' : 'orca_auto_wake');
+  return delivery;
 }
 
 /**

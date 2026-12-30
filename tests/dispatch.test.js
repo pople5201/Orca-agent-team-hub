@@ -699,3 +699,298 @@ test('an approval before the first poll still yields one addressed dispatch row'
   assert.equal(f.sent('DEV').length,1);
   assert.equal(f.db.prepare("SELECT COUNT(*) n FROM pending_deliveries WHERE target_role=? AND status='DELIVERED'").get(f.dev).n,1);
 });
+
+const faults = ['测试报错 500','验证不通过','已完成部署但线上崩溃','等待接口超时恢复',
+  '复核发现严重回归','测试出现异常','已发现生产数据库离线'];
+const statuses = ['正在测试','测试正常','已排除故障','验证通过','没有异常','回归测试通过','已排除故障，正在验证',
+  '测试未发现错误','已恢复正常，测试无报错'];
+function audit(f, notification) {
+  return JSON.parse(f.db.prepare('SELECT payload_json FROM events WHERE id=?').get(notification.event_id).payload_json);
+}
+function checkDisposition(f, notification, expected) {
+  const p=audit(f,notification);
+  assert.equal(notification.disposition,expected);
+  assert.equal(p.disposition,expected);
+  assert.equal(p.queued,expected==='queued');
+  assert.equal(p.coalesced,expected==='coalesced');
+  assert.equal(p.delivery_mode,notification.delivery_mode);
+}
+
+for (const merged of [false,true]) test('recheck legacy fault and status clauses, merged='+merged,async t=>{
+  const f=await fixture(t,merged);
+  const {id:task_id}=await f.create();
+  await f.tick();
+  await f.rpc(f.dev,'task_claim',{task_id});
+  const addr=f.targets[f.owner];
+  const unknown=['已完成独立分析，附第二版结论','测试环境证书将于明天到期','预计要重新分配权限吗？',
+    '已排除故障，但仍需协助恢复','等待人工扫码','权限不足，无法推进'];
+  const calls=[];
+  for(const item of [...faults,...statuses,...unknown]) {
+    const before=f.sent(addr).length;
+    const n=await f.notify('进度：'+item,{task_id});
+    const queued=f.queued(f.owner).length;
+    await f.tick();
+    calls.push([n,queued,f.sent(addr).length-before]);
+  }
+  t.diagnostic('legacy faults/status/other '+calls.map(c=>c[2]).join(''));
+  const expected=[...faults.map(()=>1),...statuses.map(()=>0),...unknown.map(()=>1)];
+  assert.deepEqual(calls.map(c=>c[1]),expected);
+  assert.deepEqual(calls.map(c=>c[2]),expected);
+  assert.ok(f.sent(addr).every(r=>r.receipt));
+  for(const [n,count] of calls)checkDisposition(f,n,count?'queued':'recorded');
+  assert.ok(calls.slice(0,faults.length).every(([n])=>n.purpose==='blocker'));
+});
+
+async function finishTask(f,id) {
+  await f.submit(id);
+  await f.review(id);
+  await f.merge(id);
+}
+
+for (const explicit of [false,true]) test('recheck delivered task in a live Epic, explicit='+explicit,async t=>{
+  const f=await fixture(t);
+  const {id:task_id}=await f.create({decision_scope:'global_rules'});
+  const other=await f.create({title:'unrelated'});
+  const card=listHumanDecisionsFromDb(f.db)[0];
+  runImmediateTransaction(f.db,tx=>resolveHumanDecision(tx,{decisionId:card.id,chosenOption:card.options[0]}));
+  await finishTask(f,task_id);
+  await f.tick();
+  await f.rpc(f.dev,'task_claim',{task_id:other.id});
+  const message=task_id+(explicit?' 高风险单已合入，请最终验收':' 已合入，请负责人验收');
+  const n=await f.notify(message,{task_id,...(explicit&&{purpose:'final'})});
+  const queued=f.queued('lead').length;
+  await f.tick();
+  t.diagnostic('task acceptance '+[audit(f,n).queued,n.disposition,queued,f.sent('A').length].join('/'));
+  assert.equal(queued,1);
+  assert.deepEqual(f.sent('A').map(r=>r.receipt),[true]);
+  checkDisposition(f,n,'queued');
+  const retry=await f.notify('同一交付请终验',{task_id,purpose:'final'});
+  checkDisposition(f,retry,'coalesced');
+  const premature=await f.notify('请最终验收',{purpose:'final'});
+  checkDisposition(f,premature,'recorded');
+  const update=await f.notify('独立新结果',{purpose:'result',task_id});
+  checkDisposition(f,update,'queued');
+  await f.tick();
+  assert.equal(f.sent('A').length,2);
+});
+
+for (const next of ['architecture','routine','approved','rejected','unchanged']) {
+  test('recheck manual acceptance before automatic delivery, '+next,async t=>{
+    const f=await fixture(t);
+    const {id}=await f.create();
+    await finishTask(f,id);
+    f.live('A','working');
+    const notice=await f.notify('全部合入，请最终验收',{purpose:'final'});
+    assert.equal(f.queued('lead').length,1);
+    let premature;
+    if (next==='architecture'||next==='routine') {
+      const reopened=await f.create({title:'second',decision_scope:next});
+      premature=reopened.id;
+    } else if(next!=='unchanged') {
+      await f.rpc('lead','epic_manage',{action:'finalize_review',epic_id:f.epicId,
+        verdict:next==='approved'?'approve':'reject',note:'owner action'});
+    }
+    f.live();
+    await f.tick();
+    await worker.reconcilePendingBacklog(f.host,{projectId:f.projectId,force:true});
+    t.diagnostic('stale acceptance '+next+' '+f.sent('A').length);
+    assert.equal(f.sent('A').length,Number(next==='unchanged'));
+    assert.equal(f.queued('lead').length,0);
+    checkDisposition(f,notice,'queued');
+    if(premature) checkDisposition(f,await f.notify('请最终验收',{task_id:premature,purpose:'final'}),'recorded');
+  });
+}
+
+for(const [first,clear] of [['lead','pm'],['pm','lead'],['pm','pm'],['lead','lead']]){
+  test('recheck acting owner issue '+first+' to '+clear,async t=>{
+    const f=await fixture(t,true);
+    const {id:task_id}=await f.create();
+    await f.tick();
+    const ping=async(target_role,purpose)=>{
+      const n=await f.notify('网络不可达',{target_role,purpose,task_id,reason_key:'network'});
+      await f.tick();
+      return n;
+    };
+    const notices=[await ping(first,'blocker'),await ping(clear,'resolved'),await ping(first,'blocker')];
+    t.diagnostic('issue recurrence '+first+'/'+clear+' '+f.sent('PM').length);
+    assert.deepEqual(f.sent('PM').map(r=>r.receipt),[true,true]);
+    const duplicate=await ping(clear,'blocker');
+    assert.equal(f.sent('PM').length,2);
+    for(const [i,d] of ['queued','recorded','queued'].entries())checkDisposition(f,notices[i],d);
+    checkDisposition(f,duplicate,'coalesced');
+    f.live('PM','working');
+    await ping(clear,'resolved');
+    await ping(first,'blocker');
+    await ping(clear,'resolved');
+    assert.equal(f.queued('pm').length,0);
+    f.live();
+    await ping(clear,'blocker');
+    assert.equal(f.sent('PM').length,3);
+  });
+}
+
+if(base) for(const state of ['sent','busy','unknown']) test('recheck legacy direct PM final after upgrade, '+state,async t=>{
+  const f=await fixture(t,true,await legacyModules(t,base));
+  const {id}=await f.create();
+  await finishTask(f,id);
+  await f.tick();
+  const start=f.sent('PM').length;
+  if(state==='busy') f.live('PM','working');
+  if(state==='unknown') f.mode('unknown');
+  const n=await f.notify('全部合入，请最终验收',{target_role:'pm'});
+  assert.equal(audit(f,n).purpose,undefined);
+  await f.tick();
+  const before=f.queued('pm').length;
+  await f.upgrade();
+  f.mode('ok');
+  const recover=()=>worker.reconcilePendingBacklog(f.host,{projectId:f.projectId,force:true});
+  await recover();
+  const after=f.queued('pm').length;
+  f.live();
+  await recover();
+  await f.tick();
+  await recover();
+  const messages=f.sent('PM').slice(start);
+  t.diagnostic('upgrade '+[state,before,after,messages.length,messages.filter(m=>m.receipt).length].join('/'));
+  assert.equal(before,Number(state!=='sent'));
+  assert.equal(after,before);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].receipt,state!=='unknown');
+  assert.doesNotMatch(messages[0].body,/共 2 条待办通知/);
+  if(state==='unknown') assert.equal(f.queued('pm')[0].last_error,'receipt_unknown');
+  else assert.equal(f.queued('pm').length,0);
+});
+
+for(const merged of [false,true]) test('recheck intentional panel recovery with note, merged='+merged,async t=>{
+  const f=await fixture(t,merged);
+  const handlers=new Map();
+  const plugin={host:{has:k=>k==='settings.get',call:async()=>({settings:{autoStartWebBoard:false,autoWakeOnHandoff:false}})},
+    events:{on(){}},commands:{register(){}},panels:{post(){},handle(k,fn){handlers.set(k,fn);}},log(){}};
+  const cold=await import('../src/plugin/worker.js?recovery-'+merged);
+  await cold.default(plugin);
+  try {
+    const addr=f.targets[f.owner];
+    const recover=(note,extra={})=>handlers.get('team-hub.rewakeRole')({
+      projectId:f.projectId,role:f.owner,note,...extra});
+    const counts=[];
+    for (const note of ['进度：已切换模型','','请继续核实原单']) {
+      const before=f.sent(addr).length;
+      const r=await recover(note);
+      counts.push([r.woken,f.sent(addr).length-before]);
+    }
+    t.diagnostic('panel '+counts.map(c=>c[1]).join('/'));
+    assert.deepEqual(counts,[[true,1],[true,1],[true,1]]);
+    assert.ok(f.sent(addr).every(r=>r.receipt));
+    assert.equal((await recover('进度：正在测试',{epicId:f.epicId})).via,'recorded');
+    assert.equal((await recover('进度：已切换模型',{purpose:'progress'})).via,'recorded');
+    const gated=await f.create({decision_scope:'permissions'});
+    await assert.rejects(recover('请认领',{role:f.dev,taskId:gated.id}));
+    assert.equal(f.sent('DEV').length,0);
+    f.live(addr,'waiting');
+    await recover('进度：已切换模型');
+    f.live(addr,'working');
+    await f.tick();
+    assert.equal(f.sent(addr).length,3);
+    assert.equal(f.queued(f.owner).length,1);
+    f.live();
+    await f.tick();
+    assert.equal(f.sent(addr).length,4);
+    await updateMemberProfile({projectId:f.projectId,role:f.dev,manualOnly:true});
+    const manual=await recover('已切换模型',{role:f.dev});
+    assert.equal(manual.woken,false);
+    assert.equal(f.sent('DEV').length,0);
+  } finally { await cold.deactivate(); }
+});
+
+for(const mode of ['manual','automatic','reconcile']) test('final state changes while looking up the recipient: '+mode,async t=>{
+  const f=await fixture(t);
+  const task=await f.create();
+  await finishTask(f,task.id);
+  if(mode==='manual') await f.notify('整项待终验',{task_id:task.id,purpose:'final'});
+  await f.notify('新成果保留',{task_id:task.id,purpose:'result'});
+  let reopened;
+  f.host.host.has=k=>k==='workspace.list';
+  f.host.host.call=async()=>{
+    if(!reopened) reopened=await f.create({title:'next scope',decision_scope:'architecture'});
+    return {workspaces:[]};
+  };
+  if(mode==='reconcile') await worker.reconcilePendingBacklog(f.host,{projectId:f.projectId,force:true});
+  else await f.tick();
+  assert.equal(reopened.approval_state,'pending');
+  await f.tick();
+  const mail=f.sent('A');
+  assert.deepEqual(mail.map(r=>r.receipt),[true]);
+  assert.match(mail[0].body,/新成果保留/);
+  assert.doesNotMatch(mail[0].body,/整项待终验|亲自终验|共 2 条待办通知/);
+  assert.equal(f.queued('lead').length,0);
+});
+
+test('a new request scoped to a delivered protected task during a later work round has its own receipt',async t=>{
+  const f=await fixture(t);
+  const {id:task_id}=await f.create({decision_scope:'global_rules'});
+  const card=listHumanDecisionsFromDb(f.db)[0];
+  runImmediateTransaction(f.db,tx=>resolveHumanDecision(tx,{decisionId:card.id,chosenOption:card.options[0]}));
+  await finishTask(f,task_id);
+  const old=await f.notify('本轮整项终验',{task_id,purpose:'final'});
+  const other=await f.create({title:'new task'});
+  const current=await f.notify(task_id+' 已合入，请负责人验收',{task_id});
+  await f.tick();
+  checkDisposition(f,old,'queued');
+  checkDisposition(f,current,'queued');
+  assert.equal(f.sent('A').length,1);
+  assert.match(f.sent('A')[0].body,/请负责人验收/);
+  assert.doesNotMatch(f.sent('A')[0].body,/本轮整项终验/);
+  await finishTask(f,other.id);
+  await f.tick();
+  assert.equal(f.sent('A').length,2);
+  await f.rpc('lead','epic_manage',{action:'finalize_review',epic_id:f.epicId,verdict:'approve'});
+  checkDisposition(f,await f.notify('请负责人验收',{task_id,purpose:'final'}),'recorded');
+  await f.tick();
+  assert.equal(f.sent('A').length,2);
+});
+
+test('an issue resolved at a different role cannot cancel an independent lead or a later work round',async t=>{
+  const f=await fixture(t);
+  const {id:task_id}=await f.create();
+  await f.tick();
+  const ping=(target_role,purpose)=>f.notify('需排查',{task_id,purpose,reason_key:'ticket',target_role},f.dev);
+  await ping('lead','blocker');
+  await f.tick();
+  await ping('pm','resolved');
+  await ping('lead','blocker');
+  await f.tick();
+  assert.equal(f.sent('A').length,1);
+  await f.submit(task_id);
+  await f.review(task_id,'reject');
+  await f.tick();
+  await ping('lead','blocker');
+  await f.tick();
+  assert.equal(f.sent('A').length,2);
+  assert.ok(f.sent('A').every(r=>r.receipt));
+});
+
+test('acting owner aliases preserve sender and individual acceptance ends on owner rejection',async t=>{
+  const f=await fixture(t,true);
+  const task=await f.create(), other=await f.create({title:'other'});
+  const ping=async(from,target_role,purpose)=>{
+    const n=await f.notify('等待材料',{task_id:task.id,target_role,purpose,reason_key:'sample'},from);
+    await f.tick();
+    return n;
+  };
+  checkDisposition(f,await ping(f.dev,'lead','blocker'),'queued');
+  checkDisposition(f,await ping('qa_review','pm','resolved'),'recorded');
+  checkDisposition(f,await ping(f.dev,'pm','blocker'),'coalesced');
+  checkDisposition(f,await ping('qa_review','lead','blocker'),'queued');
+  assert.equal(f.sent('PM').length,2);
+  await finishTask(f,task.id);
+  f.live('PM','working');
+  checkDisposition(f,await f.notify('请验收本单',{task_id:task.id,purpose:'final'}),'queued');
+  await f.tick();
+  assert.equal(f.queued('pm').length,1);
+  await finishTask(f,other.id);
+  await f.rpc('pm','epic_manage',{action:'finalize_review',epic_id:f.epicId,verdict:'reject'});
+  f.live();
+  await f.tick();
+  assert.equal(f.sent('PM').length,2);
+  assert.equal(f.queued('pm').length,0);
+});

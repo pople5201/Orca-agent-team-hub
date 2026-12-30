@@ -961,6 +961,18 @@ function readReadOnlyCurrentK(rec, fallbackAgent = '') {
   return usage.available ? usage.current_k : null;
 }
 
+// Host lookups may allow a change of round or a new receipt. Rebuild the
+// outgoing message from the original address and IDs only. New results
+// which arrived during the lookup belong to the next drain.
+function currentBundle(db,role,bundle) {
+  const ids = new Set(bundle.ids);
+  return runImmediateTransaction(db,tx=>{
+    const {kept_rows} = pruneObsoleteQueuedDeliveries(tx,role);
+    return coalesceQueuedDeliveriesForRole(kept_rows.filter(r=>ids.has(r.id) &&
+      r.target_session_id === bundle.target_session_id && r.last_error !== 'receipt_unknown'));
+  });
+}
+
 /**
  * Single-primary-session delivery engine for ONE role's coalesced `pending_deliveries` bundle.
  *
@@ -1025,6 +1037,8 @@ export async function deliverCoalescedBundleForRole(
               (!route && current.chat_channel !== 'web_ego')) {
             return { woken: false, via: 'queued_after_rebind', role };
           }
+          bundle = currentBundle(db,role,bundle);
+          if (!bundle) return {woken:false,via:'superseded',role};
           const message = buildWebChatPushMessage({
             projectName: projectName || projectId,
             role,
@@ -1239,6 +1253,8 @@ export async function deliverCoalescedBundleForRole(
       });
     }
 
+    bundle = currentBundle(db,role,bundle);
+    if (!bundle) return {woken:false,via:'superseded',role};
     const fallback = Boolean(route && requested !== boundSessionId);
     const note = fallback ? '原发起对话不可用，交给同项目上次使用的总负责人。\n' + bundle.body : bundle.body;
     const handoffBody = buildRoleHandoffMessage(member, resolved.path, note, {
@@ -1681,6 +1697,9 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
           if (ev.event_type === 'ROLE_WAKE_DISPATCHED') continue;
           boardChanged = true;
           const payload = parseJsonSafe(ev.payload_json, {});
+          if (ev.event_type === 'EPIC_READY_FOR_LEAD' && !entry.db.prepare(
+            "SELECT 1 FROM epics WHERE id=? AND status='READY_FOR_LEAD' AND ?=(SELECT MAX(id) FROM events WHERE epic_id=? AND event_type='EPIC_READY_FOR_LEAD')"
+          ).get(ev.epic_id,ev.id,ev.epic_id)) continue;
 
           // Desktop alerts for high-priority escalations & Epic ready
           if (
@@ -3911,7 +3930,9 @@ async function startPlugin(orca) {
         const projectId = input?.projectId;
         const role = normalizeRole(input?.role);
         if (!projectId || !role) throw new Error('projectId and role are required.');
-        if (input.note || input.purpose || input.taskId || input.epicId) {
+        // A note alone describes the operator's explicit recovery click.
+        // Scoped messages and explicit progress still follow notification policy.
+        if (input.purpose || input.taskId || input.epicId) {
           return await wakeRoleInOrca(orca, {projectId,role,subject:`手动恢复唤醒：${role}`,
             note:String(input.note || '请核对原单并继续执行。').trim(),taskId:input.taskId,
             epicId:input.epicId,purpose:input.purpose,reasonKey:input.reasonKey});
@@ -4076,7 +4097,7 @@ async function startPlugin(orca) {
           pruneObsoleteQueuedDeliveries(tx, role, { nowIso });
         });
         const queuedRows = webQueue(listQueuedDeliveries(entry.db, role), member);
-        const bundle = coalesceQueuedDeliveriesForRole(groupDeliveries(queuedRows)[0]);
+        let bundle = coalesceQueuedDeliveriesForRole(groupDeliveries(queuedRows)[0]);
 
         const targetUrl =
           input?.webChatUrl !== undefined && String(input.webChatUrl).trim()
@@ -4116,6 +4137,10 @@ async function startPlugin(orca) {
           };
         }
 
+        if (bundle) {
+          bundle = currentBundle(entry.db,role,bundle);
+          if (!bundle) return {sent:false,reason:'superseded'};
+        }
         const message = buildWebChatPushMessage({
           projectName,
           role: member.role,

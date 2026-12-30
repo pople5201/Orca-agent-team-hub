@@ -5,12 +5,14 @@ export const PURPOSES = ['progress','dispatch','review','decision','blocker','re
 
 const normalize = text => String(text || '').replace(/[‐‑‒–−]/g,'-').replace(/[*\x60]/g,'').trim();
 const progressLabel = /^(?:【|\[)?(?:例行进度|例行更新|进度(?:更新|同步|汇报|回报|报告|通知)?|进展(?:同步|汇报)?|状态同步|阶段(?:进展|进度|汇报)|过程更新|progress(?: update)?)(?:[】\]：:，、。\s]|$)/i;
-const issue = /(?:阻塞|阻断|受阻|卡住|卡在|无法|不能继续|不可(?:写|读|用|达)|不足|耗尽|缺少|缺失|暂停|中断|拒绝访问|失败|求助|协助|急需|等待?(?:业主|你|您)|登录过期|阻碍|\b(?:blocked|blocker|help|failed|stopped)\b)/i;
+const issue = /(?:阻塞|阻断|受阻|卡住|卡在|无法|不能继续|不可(?:写|读|用|达)|不足|耗尽|缺少|缺失|暂停|中断|拒绝访问|失败|求助|协助|急需|等待?(?:业主|你|您)|登录过期|阻碍|报错|异常|崩溃|超时|(?:不|未)通过|严重回归|故障|离线|冲突|错误|\b(?:blocked|blocker|help|failed|stopped|timeout|error|crash)\b)/i;
 const request = /(?:[?？]|请(?:您|你|业主|负责人)?(?:决定|确认|授权|选择|回复|处理|提供|介入|批准|拍板|裁决)|(?:需要?|等待?|待)(?:业主|你|您)?(?:确认|授权|批准|决定|决策|拍板|裁决)|是否|如何|怎么|\bdecision\b)/i;
 const acceptance = /(?:请|等待|待|交由|提交)(?:负责人|您|你)?(?:最终验收|终验|终审)|^最终验收[：:]|请(?:负责人)?亲验|请(?:负责人|您|你)验收|(?:已合入|已合并|集成完毕)[，,]?请验收|ready for (?:final review|lead)/i;
 
 function routineClause(clause) {
   const text = clause.replace(/^(?:执行岗|原岗|负责人|总控|本单|任务|当前|目前|上次|此前|业主|已由执行岗)/,'');
+  if (/^(?:回归测试|测试|验证|复核)?(?:(?:一切|已恢复)?正常|已?通过|(?:无|没有|未发现|未出现)(?:异常|报错|错误|故障|问题))$/.test(text)) return true;
+  if (/^(?:已排除(?:故障|异常)|(?:故障|异常)已排除|阻塞已解除|进行中|in progress|\d{1,3}%)$/i.test(text)) return true;
   return /^(?:已(?:完成派工|建单|派工|认领|提交(?:完成|审核)?|送审|批准|确认|通过|退回返工|安排(?:独立)?(?:复核|跨审))|正在(?:执行|处理|验证|复核|测试|返工|修复)|等待(?:总控|独立|PM)?(?:审核|复核|跨审|核收|验收)|无需(?:回复|操作|拍板)|(?:暂无|没有|无)(?:实质)?阻塞|稍后回报|后续回报)$/i.test(text);
 }
 
@@ -36,10 +38,9 @@ export function purposeOf({ purpose, target_role: role, from_role: from, reroute
   if (request.test(remaining)) return 'decision';
   if (owner && acceptance.test(remaining)) return 'final';
   if (urgent || /请|需要|必须|紧急|风险|新成果|证据|附件|例外|\b(?:urgent|please|action required)\b/i.test(remaining)) return 'handoff';
-  // An unfamiliar second clause may be a new instruction or result.
-  if (clauses.length && (!remaining || (progressLabel.test(text) &&
-      /^(?:已|正在|进行中|完成|等待|预计|进度|阶段|测试|验证|复核|\d+%|in progress)[^，]*$/i.test(remaining)))) return 'progress';
-  return 'handoff';
+  // A progress heading says nothing about the rest of the message. Require
+  // positive evidence for every clause, including single-clause updates.
+  return clauses.length && !remaining ? 'progress' : 'handoff';
 }
 
 export function journalOnly(purpose, target) {
@@ -57,6 +58,7 @@ const actions = {
     'HUMAN_TASK_FORCE_UNLOCKED','TASK_ARBITRATED','HUMAN_TASK_ARBITRATED','TASK_LEASE_EXPIRED','TASK_RELEASED'],
   review: ['TASK_SUBMITTED'],
   final: ['EPIC_READY_FOR_LEAD'],
+  taskFinal: ['TASK_MERGED'],
   open: ['EPIC_CREATED'],
   escalation: ['TASK_ESCALATED','TASK_AUTO_ESCALATED','TASK_LEASE_EXPIRED_ESCALATED'],
 };
@@ -69,11 +71,42 @@ function eventAt(db, phase, id, row) {
     .get(id,...types,row.trigger_event_id,row.created_at,row.trigger_event_id)?.id;
 }
 
+// Recover the scope at the time of the request. A later task must neither
+// turn an old Epic final into a task review nor suppress a new task review.
+function requestedAcceptance(db,row,event,p,task) {
+  const kind = 'final', silent = {kind,silent:true};
+  if (event.task_id && (task?.status !== 'MERGED' ||
+      !['not_required','approved'].includes(task.approval_state))) return silent;
+  const origin = p.reply_to_event_id || task?.origin_event_id;
+  if (origin) {
+    const completed = db.prepare(`SELECT dedup_key FROM pending_deliveries WHERE target_role=?
+      AND target_session_id IS ? AND dedup_key LIKE ? AND created_at<=? ORDER BY id DESC LIMIT 1`)
+      .get(row.target_role,row.target_session_id,'handoff:'+origin+':%',event.created_at);
+    if (completed) return {kind,tag:completed.dedup_key,scope:event.epic_id};
+  }
+  const scope = event.epic_id;
+  const epic = db.prepare('SELECT status FROM epics WHERE id=?').get(scope);
+  if (!epic || ['APPROVED','ARCHIVED'].includes(epic.status)) return silent;
+  const round = db.prepare(`SELECT id,event_type FROM events WHERE epic_id=? AND id<=?
+    AND event_type IN ('EPIC_READY_FOR_LEAD','TASK_CREATED','EPIC_REJECTED','HUMAN_EPIC_REJECTED')
+    ORDER BY id DESC LIMIT 1`).get(scope,event.id);
+  if (round?.event_type === 'EPIC_READY_FOR_LEAD') {
+    if (epic.status !== 'READY_FOR_LEAD') return silent;
+    return {kind,scope,anchor:round.id,tag:JSON.stringify([kind,scope,round.id])};
+  }
+  if (!task || round?.event_type !== 'TASK_CREATED') return silent;
+  if (db.prepare(`SELECT 1 FROM events WHERE epic_id=? AND id>?
+    AND event_type IN ('EPIC_REJECTED','HUMAN_EPIC_REJECTED') LIMIT 1`).get(scope,event.id)) return silent;
+  const merged = eventAt(db,'taskFinal',task.id,{trigger_event_id:event.id,created_at:event.created_at});
+  if (!merged) return silent;
+  return {kind:'taskFinal',scope:task.id,anchor:merged,tag:JSON.stringify(['taskFinal',task.id,merged])};
+}
+
 const phases = {
   created:'dispatch',ready:'dispatch',unlocked:'dispatch',unblocked:'dispatch',rework:'dispatch',
   submitted:'review',review:'review',escalated:'escalation',
 };
-export function occurrence(db, row) {
+export function occurrence(db, row, mergedPm) {
   const key = row.dedup_key || '';
   const task = /^task:(TASK-\d+):(\w+)/.exec(key);
   const backlog = /^reconcile:(ready|review|escalated):(TASK-\d+)/.exec(key);
@@ -96,7 +129,8 @@ export function occurrence(db, row) {
     const p = parse(event.payload_json);
     if (p.target_role !== row.target_role && !(p.target_role === 'lead' && row.target_role === 'pm')) return null;
     const current = event.task_id && db.prepare('SELECT * FROM tasks WHERE id=?').get(event.task_id);
-    kind = purposeOf(p,current);
+    const actingOwner = mergedPm && row.target_role === 'pm';
+    kind = purposeOf(p,current,actingOwner);
     if (journalOnly(kind,row.target_role)) return { silent:true, kind };
     if (kind === 'result') return {kind};
     if (kind === 'open' && event.epic_id) {
@@ -111,35 +145,28 @@ export function occurrence(db, row) {
         AND epic_id IS ? AND task_id IS ? AND json_valid(payload_json)
         AND json_extract(payload_json,'$.purpose')='resolved'
         AND json_extract(payload_json,'$.source_session_id') IS ?
-        AND json_extract(payload_json,'$.rerouted_from') IS ?
+        AND (?=1 OR json_extract(payload_json,'$.rerouted_from') IS ?)
         AND json_extract(payload_json,'$.target_role')=? AND json_extract(payload_json,'$.reason_key')=?
         AND json_extract(payload_json,'$.reply_to_event_id') IS ? AND actor_role=?`)
-        .get(event.epic_id,event.task_id,p.source_session_id ?? null,p.rerouted_from ?? null,row.target_role,reason,
+        .get(event.epic_id,event.task_id,p.source_session_id ?? null,actingOwner ? 1 : 0,p.rerouted_from ?? null,row.target_role,reason,
           p.reply_to_event_id ?? null,event.actor_role).id;
       if (resolution > event.id) return {silent:true,kind};
       const cycle = event.task_id ? eventAt(db,'dispatch',event.task_id,row) : null;
-      return {kind,scope,tag:JSON.stringify([kind,scope,event.actor_role,p.source_session_id,p.rerouted_from,p.reply_to_event_id,reason,resolution,cycle])};
+      // A direct PM report and a rerouted Lead report address the same
+      // acting owner. Keep origin, sender, task and work cycle independent.
+      const via = actingOwner ? null : p.rerouted_from;
+      return {kind,scope,tag:JSON.stringify([kind,scope,event.actor_role,p.source_session_id,via,
+        p.reply_to_event_id,reason,resolution,cycle])};
     }
     if (kind === 'dispatch' && current?.assignee_role === row.target_role) id = event.task_id;
     if (kind === 'review' && row.target_role === 'pm' && current?.assignee_role === event.actor_role) id = event.task_id;
     if (kind === 'final' && event.epic_id && ['lead','pm'].includes(row.target_role)) {
-      const origin = p.reply_to_event_id || current?.origin_event_id;
-      if (origin) {
-        const completed = db.prepare(`SELECT dedup_key FROM pending_deliveries WHERE target_role=?
-          AND target_session_id IS ? AND dedup_key LIKE ? ORDER BY id DESC LIMIT 1`)
-          .get(row.target_role,row.target_session_id,'handoff:'+origin+':%');
-        if (completed) return {kind,tag:completed.dedup_key,scope:event.epic_id};
-      }
-      // A progress checkpoint cannot advance a live routine task into final
-      // review. Completion will produce its own event under the original address.
-      const phase = db.prepare('SELECT status FROM epics WHERE id=?').get(event.epic_id);
-      if (!['READY_FOR_LEAD','APPROVED','ARCHIVED'].includes(phase?.status) &&
-          db.prepare("SELECT 1 FROM tasks WHERE epic_id=? AND decision_scope='routine' AND status NOT IN ('MERGED','CANCELLED') LIMIT 1")
-            .get(event.epic_id)) return {kind,silent:true};
-      id = event.epic_id;
+      return requestedAcceptance(db,row,event,p,current);
     }
   }
   if (!id || !actions[kind]) return null;
+  if (kind === 'final' && !db.prepare("SELECT 1 FROM epics WHERE id=? AND status='READY_FOR_LEAD'").get(id))
+    return {kind,silent:true};
   const anchor = eventAt(db,kind,id,row);
   return anchor ? {kind,scope:id,anchor,tag:JSON.stringify([kind,id,anchor])} : null;
 }
@@ -157,7 +184,7 @@ export function superseded(db, intent) {
 
 // Reuse the outbox receipt, including on cold startup. The existing key and
 // trigger ID remain intact for the original routing and recovery code.
-export function previousDelivery(db, row, intent = occurrence(db,row)) {
+export function previousDelivery(db, row, intent, mergedPm) {
   if (!intent?.tag) return null;
   const like = '%' + intent.scope + '%';
   const candidates = db.prepare(`SELECT d.* FROM pending_deliveries d
@@ -168,7 +195,7 @@ export function previousDelivery(db, row, intent = occurrence(db,row)) {
       AND (d.id<? OR d.status='DELIVERED' OR d.last_error='receipt_unknown')
       AND d.id!=? ORDER BY d.id DESC`).all(row.target_role,row.target_session_id,like,intent.tag,
         intent.scope,intent.scope,row.id ?? Number.MAX_SAFE_INTEGER,row.id ?? -1);
-  return candidates.find(prior=>occurrence(db,prior)?.tag===intent.tag) || null;
+  return candidates.find(prior=>occurrence(db,prior,mergedPm)?.tag===intent.tag) || null;
 }
 
 export function knownDecision(db, { question, context, epicId, role, sessionId, state }) {
