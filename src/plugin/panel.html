@@ -405,6 +405,7 @@
         showDelProjConfirm: false,
         confirmDelRole: null,
         wizardOrcaProjectId: null,
+        wizardSelectionKey: null,
         wizardManualPath: '',
         wizardCheckedRolesByTpl: {},
         wizardTemplateId: 'web_site',
@@ -586,16 +587,23 @@
         const activeTpl = templates.find(t => t.id === ui.wizardTemplateId) || templates[0] || { id: 'web_site', name: '单网站构建', description: '', roles: [] };
         ui.wizardTemplateId = activeTpl.id;
 
-        if (!ui.wizardOrcaProjectId || (ui.wizardOrcaProjectId !== '__manual__' && !ui.orcaProjects.some(p => p.id === ui.wizardOrcaProjectId))) {
-          ui.wizardOrcaProjectId = ui.focusedWorkspace?.orcaProjectId || ui.orcaProjects[0]?.id || '__manual__';
+        // Background refresh can replace ui.orcaProjects while this form is open.
+        const choices = ui.orcaProjects;
+        if (!ui.wizardOrcaProjectId) {
+          const initial = choices.find(p => p.id === ui.focusedWorkspace?.orcaProjectId) || choices[0];
+          ui.wizardOrcaProjectId = initial?.id || '__manual__';
+          ui.wizardSelectionKey = initial?.selectionKey || null;
         }
         const savedChecked = ui.wizardCheckedRolesByTpl[activeTpl.id];
 
-        const orcaOpts = ui.orcaProjects.map(p => {
+        const orcaOpts = choices.map(p => {
           const tag = p.initialized ? ' (已接入)' : '';
-          const sel = ui.wizardOrcaProjectId === p.id ? ' selected' : '';
+          const sel = ui.wizardSelectionKey === p.selectionKey ? ' selected' : '';
           return '<option value="' + esc(p.id) + '"' + sel + '>' + esc(p.name + tag) + '</option>';
         });
+        if (ui.wizardOrcaProjectId !== '__manual__' && !choices.some(p => p.selectionKey === ui.wizardSelectionKey)) {
+          orcaOpts.unshift('<option value="" selected disabled>项目已变更，请重新选择</option>');
+        }
         orcaOpts.push('<option value="__manual__"' + (ui.wizardOrcaProjectId === '__manual__' ? ' selected' : '') + '>手动填写本地 Git 仓库路径…</option>');
 
         const tplOpts = templates.map(t =>
@@ -662,6 +670,7 @@
 
         projSel.addEventListener('change', () => {
           ui.wizardOrcaProjectId = projSel.value;
+          ui.wizardSelectionKey = choices.find(p => p.id === projSel.value)?.selectionKey || null;
           manualInput.hidden = projSel.value !== '__manual__';
         });
         manualInput.addEventListener('input', () => {
@@ -708,8 +717,10 @@
             defaultEffort: effortSel.value,
             defaultSurface: surfaceSel.value,
           };
-          if (selVal && selVal !== '__manual__') {
+          if (selVal !== '__manual__') {
+            if (!selVal || !ui.wizardSelectionKey) return showNotice('请重新选择 Git 仓库', true);
             payload.orcaProjectId = selVal;
+            payload.orcaSelectionKey = ui.wizardSelectionKey;
           } else {
             const p = manualInput.value.trim();
             if (!p) return showNotice('请填写本地 Git 仓库路径', true);

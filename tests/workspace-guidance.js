@@ -105,15 +105,17 @@ test('native panel provisions every template and omits unchecked roles before st
   ].join('\n'), { mode: 0o700 });
   const methods = new Map();
   const workspaces = [];
+  let currentProject;
   const prior = { ...process.env };
   env.ORCA_CLI_COMMAND = cli;
   Object.assign(process.env, env);
   try {
     await activate({
       host: {
-        has: name => ['workspace.create','workspace.list','workspace.rename','settings.get'].includes(name),
+        has: name => ['project.list','workspace.create','workspace.list','workspace.rename','settings.get'].includes(name),
         async call(name, input) {
           if (name === 'settings.get') return { settings: { autoWakeOnHandoff: false } };
+          if (name === 'project.list') return { projects: [currentProject] };
           if (name === 'workspace.list') return { workspaces };
           if (name === 'workspace.rename') return {};
           assert.equal(name, 'workspace.create');
@@ -129,8 +131,10 @@ test('native panel provisions every template and omits unchecked roles before st
     });
     for (const template of [...templates, { id: 'web_site', subset: true }]) {
       const id = template.subset ? 'subset' : template.id;
-      repo(id);
+      currentProject = { id, name:id, kind:'git', path:repo(id), hostId:'local' };
+      const [choice] = (await methods.get('team-hub.projects')()).orca_projects;
       const result = await methods.get('team-hub.provisionProject')({
+        orcaSelectionKey: choice.selectionKey,
         templateId: template.id, orcaProjectId: id, defaultSurface: 'terminal',
         roles: template.subset ? ['pm','general_dev'] : undefined,
       });

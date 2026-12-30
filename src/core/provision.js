@@ -22,6 +22,7 @@ import { webAddress } from './lead-routing.js';
 import { canonicalChatId } from './context-monitor.js';
 import { TeamHubError } from './engine.js';
 import { workspaceGuidance } from './workspace-guidance.js';
+import { gitWorktreesBase, localGitRoot, repoGit, verifyRegisteredRoot, verifyRoleWorktree } from './local-git-projects.js';
 
 /**
  * Zero-CLI-friction Project & Dynamic Member Provisioning Engine.
@@ -168,6 +169,7 @@ export function ensureGitRoleExclude(gitCommonDir) {
   if (!gitCommonDir) return;
   const infoDir = path.join(gitCommonDir, 'info');
   const excludeFile = path.join(infoDir, 'exclude');
+  assertSafeGitFiles(gitCommonDir);
   if (!fs.existsSync(infoDir)) {
     fs.mkdirSync(infoDir, { recursive: true });
   }
@@ -179,16 +181,31 @@ export function ensureGitRoleExclude(gitCommonDir) {
   }
 }
 
+function assertSafeGitFiles(gitCommonDir) {
+  for (const name of ['info', 'worktrees']) {
+    const dir = fs.lstatSync(path.join(gitCommonDir, name), { throwIfNoEntry: false });
+    if (dir && !dir.isDirectory()) throw new TeamHubError('INVALID_INPUT', 'Git 管理目录不是普通目录。');
+  }
+  const exclude = fs.lstatSync(path.join(gitCommonDir, 'info', 'exclude'), { throwIfNoEntry: false });
+  if (exclude && (!exclude.isFile() || exclude.nlink !== 1)) {
+    throw new TeamHubError('INVALID_INPUT', 'Git 排除文件路径不安全。');
+  }
+}
+
 export function writeRoleBindingFile(worktreePath, role, gitCommonDir = null) {
   const normalized = normalizeRole(role);
   if (!normalized) {
     throw new TeamHubError('INVALID_INPUT', `Invalid role slug "${role}". Must match ^[a-z][a-z0-9_]{1,31}$ and not be reserved.`);
   }
   const roleFile = path.join(worktreePath, '.agent-role');
-  fs.writeFileSync(roleFile, `${normalized}\n`, 'utf8');
+  const binding = fs.lstatSync(roleFile, { throwIfNoEntry: false });
+  if (binding && (!binding.isFile() || binding.nlink !== 1 || fs.readFileSync(roleFile, 'utf8').trim() !== normalized)) {
+    throw new TeamHubError('INVALID_INPUT', '工作树身份文件不安全或已绑定其他角色。');
+  }
   if (gitCommonDir) {
     ensureGitRoleExclude(gitCommonDir);
   }
+  if (!binding) fs.writeFileSync(roleFile, `${normalized}\n`, { flag: 'wx' });
   return roleFile;
 }
 
@@ -412,6 +429,7 @@ export async function bindWorktreeToRole({
   sessionBoundMcpMtime = null,
   notes = null,
   templateId = null,
+  folderSelection = null,
   syncDeps = true,
   actorSource = 'orca_panel',
   env = process.env,
@@ -449,6 +467,10 @@ export async function bindWorktreeToRole({
     : null;
 
   const member = runImmediateTransaction(entry.db, (db) => {
+    if (folderSelection) {
+      db.prepare("INSERT OR IGNORE INTO meta (key,value,updated_at) VALUES ('orca_folder_selection',?,?)")
+        .run(JSON.stringify(folderSelection), nowIso);
+    }
     if (templateId) {
       db.prepare(
         `INSERT INTO meta (key, value, updated_at) VALUES ('project_template', ?, ?)
@@ -540,60 +562,31 @@ export async function finishTeamProvision(projectId, template, selected, env = p
   return syncGuidance(entry, env);
 }
 
-function validateGitRepoReady(repoPath) {
-  if (!repoPath || typeof repoPath !== 'string' || !repoPath.trim()) {
-    throw new TeamHubError('INVALID_INPUT', 'repo_path is required.');
-  }
-  const resolved = path.resolve(repoPath.trim());
-  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-    throw new TeamHubError('INVALID_INPUT', `Repository directory does not exist: ${repoPath}`);
-  }
+function currentBranch(root) {
   try {
-    execFileSync('git', ['-C', resolved, 'rev-parse', '--is-inside-work-tree'], { stdio: 'pipe' });
+    return repoGit(root, ['symbolic-ref', '--short', 'HEAD']);
   } catch {
-    throw new TeamHubError('INVALID_INPUT', `Not a Git repository: ${resolved}`);
+    return 'HEAD';
   }
-  try {
-    execFileSync('git', ['-C', resolved, 'rev-parse', '--verify', 'HEAD'], { stdio: 'pipe' });
-  } catch {
-    throw new TeamHubError(
-      'INVALID_STATE',
-      `Git repository "${resolved}" has no commits yet. Make an initial commit before creating worktrees.`
-    );
-  }
-  const repoRoot = execFileSync('git', ['-C', resolved, 'rev-parse', '--show-toplevel'], {
-    encoding: 'utf8',
-  }).trim();
-  const baseBranch =
-    execFileSync('git', ['-C', repoRoot, 'symbolic-ref', '--short', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim() || 'HEAD';
-  return { repoRoot, baseBranch };
 }
 
 function createOrReuseGitWorktree(repoRoot, wtDir, role, baseBranch) {
-  const branch = `team/${role}`;
-  if (fs.existsSync(wtDir) && fs.existsSync(path.join(wtDir, '.git'))) {
+  const branch = 'team/' + role;
+  if (verifyRoleWorktree(repoRoot, wtDir, role, { allowMissing: true })) {
     return { worktreePath: wtDir, branch, reused: true };
   }
+  assertSafeGitFiles(path.join(repoRoot, '.git'));
   fs.mkdirSync(path.dirname(wtDir), { recursive: true });
-  let branchExists = false;
+  let exists = true;
   try {
-    execFileSync('git', ['-C', repoRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
-      stdio: 'ignore',
-    });
-    branchExists = true;
-  } catch {
-    branchExists = false;
+    repoGit(repoRoot, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]);
+  } catch (error) {
+    if (error.status !== 1) throw error;
+    exists = false;
   }
-  if (branchExists) {
-    execFileSync('git', ['-C', repoRoot, 'worktree', 'add', wtDir, branch], { stdio: 'pipe' });
-  } else {
-    execFileSync('git', ['-C', repoRoot, 'worktree', 'add', '-b', branch, wtDir, baseBranch], {
-      stdio: 'pipe',
-    });
-  }
+  const args = exists ? ['--', wtDir, branch] : ['-b', branch, '--', wtDir, baseBranch];
+  repoGit(repoRoot, ['worktree', 'add', ...args]);
+  verifyRoleWorktree(repoRoot, wtDir, role);
   return { worktreePath: wtDir, branch, reused: false };
 }
 
@@ -603,6 +596,7 @@ function createOrReuseGitWorktree(repoRoot, wtDir, role, baseBranch) {
  */
 export async function provisionGitTeamProject({
   repoPath,
+  folderSelection = null,
   worktreesBase = null,
   baseBranch = null,
   templateId = 'web_site',
@@ -615,12 +609,10 @@ export async function provisionGitTeamProject({
   env = process.env,
   now,
 } = {}) {
-  const { repoRoot, baseBranch: detectedBase } = validateGitRepoReady(repoPath);
-  const effectiveBase = (baseBranch && String(baseBranch).trim()) || detectedBase;
+  const { root: repoRoot } = localGitRoot(repoPath, env);
+  const effectiveBase = (baseBranch && String(baseBranch).trim()) || currentBranch(repoRoot);
   const repoName = path.basename(repoRoot);
-  const wtBase =
-    (worktreesBase && path.resolve(String(worktreesBase).trim())) ||
-    path.join(path.dirname(repoRoot), `${repoName}-team-wt`);
+  const wtBase = gitWorktreesBase(repoRoot, worktreesBase, env);
 
   const tpl = getTemplate(templateId);
   const tplRoleMap = new Map(tpl.roles.map((r) => [r.role, r]));
@@ -650,6 +642,10 @@ export async function provisionGitTeamProject({
   const members = [];
   let projectId = null;
 
+  // Reject an occupied or redirected destination before creating the first role.
+  for (const { role } of requestedRoleSpecs) {
+    verifyRoleWorktree(repoRoot, path.join(wtBase, role), role, { allowMissing: true });
+  }
   for (const spec of requestedRoleSpecs) {
     const wtDir = path.join(wtBase, spec.role);
     const wt = createOrReuseGitWorktree(repoRoot, wtDir, spec.role, effectiveBase);
@@ -666,6 +662,7 @@ export async function provisionGitTeamProject({
       preferredEffort: spec.preferred_effort ?? defaultEffort,
       preferredSurface: spec.preferred_surface || defaultSurface,
       templateId: tpl.id,
+      folderSelection,
       actorSource,
       env,
       now: nowIso,
@@ -721,34 +718,16 @@ export async function addGitMemberToProject({
     throw new TeamHubError('NOT_FOUND', `Project "${projectId}" not found in Team-Hub registry.`);
   }
 
-  const existingWt = project.worktrees?.[normalizedRole];
-  if (existingWt && fs.existsSync(existingWt)) {
-    return bindWorktreeToRole({
-      worktreePath: existingWt,
-      role: normalizedRole,
-      label,
-      description,
-      manualOnly,
-      requiresScreenshot,
-      preferredAgent,
-      preferredModel,
-      preferredEffort,
-      preferredSurface,
-      notes,
-      actorSource,
-      env,
-      now,
-    });
+  const repoRoot = verifyRegisteredRoot(project, projectId, env);
+  const siblings = Object.entries(project.worktrees || {});
+  const parent = siblings.length ? path.dirname(siblings[0][1]) : null;
+  const wtBase = gitWorktreesBase(repoRoot, parent, env);
+  for (const [sibling, dir] of siblings) {
+    if (path.dirname(dir) !== wtBase) throw new TeamHubError('INVALID_INPUT', '已登记工作树的父目录不一致。');
+    verifyRoleWorktree(repoRoot, dir, sibling, { allowMissing: true });
   }
-
-  const { repoRoot, baseBranch: detectedBase } = validateGitRepoReady(project.repo_root);
-  const siblingPaths = Object.values(project.worktrees || {}).filter((p) => p && fs.existsSync(p));
-  const wtBase =
-    siblingPaths.length > 0
-      ? path.dirname(siblingPaths[0])
-      : path.join(path.dirname(repoRoot), `${path.basename(repoRoot)}-team-wt`);
-  const wtDir = path.join(wtBase, normalizedRole);
-  createOrReuseGitWorktree(repoRoot, wtDir, normalizedRole, baseBranch || detectedBase);
+  const wtDir = project.worktrees?.[normalizedRole] || path.join(wtBase, normalizedRole);
+  createOrReuseGitWorktree(repoRoot, wtDir, normalizedRole, baseBranch || currentBranch(repoRoot));
 
   return bindWorktreeToRole({
     worktreePath: wtDir,
