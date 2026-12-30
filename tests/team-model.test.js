@@ -561,6 +561,9 @@ test('delegation: legacy plans distinguish a self-assignment from prohibitions a
     ['lead 在独立分支亲自制作并验证可运行的前台设计候选。', true],
     ['禁止负责人亲自制作', false],
     ['负责人亲看原稿', false],
+    ['禁止负责人亲自修复登录问题。', false],
+    ['lead 在独立分支亲自评审修复方案。', false],
+    ['lead 在独立分支亲自修复登录问题。', true],
   ]) {
     const epicId = await f.epic('A', { archSpec: spec });
     runImmediateTransaction(f.db, db => db.prepare('DELETE FROM meta WHERE key=?').run('governance_start:' + epicId));
@@ -663,14 +666,18 @@ function approveFixtureTask(f, id) {
   ownerChoice(f.db, vote.id, APPROVE);
 }
 
-for (const title of ['为订单页开发只读视图', '实现只读看板', '验证并修复首页布局', '开发订单视图', '实现管理看板']) {
-  test('delegation rework: protected code through a real merge — ' + title, async t => {
+const queryDescription = '只读核查现有查询并优化 SQL 性能';
+for (const [title, description = 'check'] of [
+  ['为订单页开发只读视图'], ['实现只读看板'], ['验证并修复首页布局'], ['开发订单视图'], ['实现管理看板'],
+  ['查询视图优化', queryDescription], ['优化查询视图', queryDescription], ['实现只读看板', queryDescription],
+]) {
+  test('delegation rework: protected code through a real merge — ' + title + ' / ' + description, async t => {
     const f = await fixture(t, 'core_team');
     const reviewer = await addGitMemberToProject({ projectId:f.projectId, role:'qa_review', env:f.env });
     f.wt.qa_review = reviewer.member.worktree_path;
     const epicId = await f.epic('A', { goal:'开发页面' });
     const task = await f.create(epicId, {
-      assigneeRole:'general_dev', title, decisionScope:'global_rules', deliveryKind:'code', fileScope:['src/**'],
+      assigneeRole:'general_dev', title, description, decisionScope:'global_rules', deliveryKind:'code', fileScope:['src/**'],
     });
     approveFixtureTask(f, task.id);
     const dev = f.wt.general_dev;
@@ -699,14 +706,21 @@ for (const title of ['为订单页开发只读视图', '实现只读看板', '�
   });
 }
 
-test('delegation rework: reviewing a design or implementation does not request production', async t => {
-  const f = await fixture(t, 'core_team');
-  for (const [title, goal, archSpec] of [
-    ['首页设计稿评审', '复验页面实现', '仅评审，负责人亲看原稿'],
-    ['设计稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
-    ['原稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
-    ['复核设计稿', '评审现有实现', '禁止开发页面。举例：实现新版首页。禁止负责人亲自制作。'],
-  ]) {
+for (const [title, goal, archSpec, expected = []] of [
+  ['首页设计稿评审', '复验页面实现', '仅评审，负责人亲看原稿'],
+  ['设计稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
+  ['原稿质量评审', '好好看看，这设计为什么这么烂', '仅审不改稿'],
+  ['复核设计稿', '评审现有实现', '禁止开发页面。举例：实现新版首页。禁止负责人亲自制作。'],
+  ['只读排查故障原因', '输出排查报告与最小修复方案', '仅只读排查，提交最小修复方案与回归用例，不改源码。'],
+  ['回归复验｜确认分组修复生效', '确认修复在新工作树晚出现时能自动分组', '仅跑只读定向回归测试，交一份复验短报告。'],
+  ['设计评审', '评估新版页面质量', '前端上周已完成首页开发，本次仅看原稿并给出评审结论，不做任何改动。'],
+  ['独立审查自动分组修复', '独立审查已加载的修复代码', '只读审查指定提交，输出短评和可选修复方案。'],
+  ['页面整改', '先评审，再修复页面', '审查岗只读排查，执行岗负责修复。', ['MISSING_TASK']],
+  ['页面复核', '评审已有页面', '另由执行岗编码并提交代码。', ['MISSING_TASK']],
+  ['页面维护', '修复已上线页面的布局', '旧版已完成开发，保留原稿。', ['MISSING_TASK']],
+]) {
+  test('delegation rework: review-only delivery at readiness and finalization — ' + title, async t => {
+    const f = await fixture(t, 'core_team');
     const epicId = await f.epic('A', { title, goal, archSpec });
     const audit = await f.create(epicId, { title:'只读复核报告', assigneeRole:'qa_review', deliveryKind:'artifact' });
     await deliver(f, audit, { artifactRefs:['report.md'] });
@@ -716,8 +730,27 @@ test('delegation rework: reviewing a design or implementation does not request p
     const final = await rpc(f, 'lead', 'epic_manage', {
       action:'finalize_review', epic_id:epicId, verdict:'approve', note:'已完成评审',
     });
-    assert.deepEqual([status.governance_warnings, final.governance_warnings], [[], []], title);
-  }
+    assert.deepEqual([status, final].map(result => result.governance_warnings.map(w => w.code)), [expected, expected]);
+  });
+}
+
+test('delegation rework: a committed review report from a developer still cannot fulfill the implementation', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A', { goal:'开发页面' });
+  const report = await f.create(epicId, {
+    assigneeRole:'general_dev', title:'查询视图优化', description:'只读核查现有查询并提交复核报告',
+    deliveryKind:'code', fileScope:['review.md'],
+  });
+  const dev = f.wt.general_dev;
+  fs.writeFileSync(path.join(dev, 'review.md'), 'review only');
+  gitAt(dev, 'add', 'review.md');
+  gitAt(dev, 'commit', '-qm', 'review only');
+  const sha = gitAt(dev, 'rev-parse', 'HEAD');
+  await deliver(f, report, { branchName:'team/general_dev', commitSha:sha });
+  await reviewTask(f.call('pm', { taskId:report.id, verdict:'approve', reviewNotes:'reviewed document' }));
+  gitAt(f.wt.pm, 'merge', '-q', '--no-ff', '--no-edit', sha);
+  await mergeTask(f.call('pm', { taskId:report.id, mergeCommitSha:gitAt(f.wt.pm, 'rev-parse', 'HEAD') }));
+  assert.deepEqual(await warningCodes(f, epicId), ['MISSING_TASK']);
 });
 
 test('delegation rework: a review clause neither grants nor cancels a separate delivery claim', async t => {

@@ -8,10 +8,10 @@ import { isWorkerRole } from './identity.js';
 
 // Advice only. No watcher, new permissions, automatic dispatch or edits to past events.
 const reviewRoles = new Set(['retro', 'qa_review', 'qa_audit', 'architecture_review', 'fact_check']);
-const reviewRequest = /^(?:请|仅|只|先|本次|负责人|亲自|独立|只读|已经?|完成|\s)*(?:看看|好好看|查看|评审|审核|审查|跨审|复现|核查|核对|检查|验证|分析|诊断|审计|调查|调研|复核|复验|终审|评估|讨论|解释|查原因|取证|测试)/;
+const reviewRequest = /^(?:请|仅|只|先|本次|负责人|亲自|独立|只读|已经?|完成|\s)*(?:看看|好好看|查看|评审|审核|审查|跨审|复现|核查|核对|检查|确认|排查|验证|分析|诊断|审计|调查|调研|复核|复验|回归复验|终审|评估|讨论|解释|查原因|取证|测试)/;
 const reviewResult = /(?:评审|审查|复核|审核|核查|审计|调研|分析)(?:报告|清单|意见|结果)?$|验收(?:报告|清单)$|^(?:仅审|只读$|review[ -]only|read[ -]only)/i;
 const implementation = /实施|开发|实现|编码|写代码|编程|修改代码|交付代码|提交代码|制作|改稿|重画|出稿|批量配置|批量修改|批量改|配置变更|修复|落地|调价|调整线上售价|交付设计稿/;
-const solo = /(?:总?负责人|总控|\blead\b|\bpm\b)\s*(?:在(?:独立|专用)?分支(?:\s+[\w./-]+)?上?\s*)?(?:本人|亲自|自己|独自|独立|独占|单独|包揽|负责|直接|全程|一人|自行|完成|来){1,5}(?:编码|开发|实现|实施|编写代码|写代码|修改代码|制作|改稿|出稿|批量配置|重画)/i;
+const solo = /(?:总?负责人|总控|\blead\b|\bpm\b)\s*(?:在(?:独立|专用)?分支(?:\s+[\w./-]+)?上?\s*)?(?:本人|亲自|自己|独自|独立|独占|单独|包揽|负责|直接|全程|一人|自行|完成|来){1,5}(?:编码|开发|实现|实施|编写代码|写代码|修改代码|制作|改稿|出稿|批量配置|重画|修复)/i;
 const done = /(?:已经?|完成了?)(?:全部|直接|独立|亲自|自行|成功|实现并|开发并|验收并|\s){0,6}(?:完成|编码|实现|开发|实施|修改代码|提交代码|交付|制作|改稿|出稿|批量配置|修复|验收|集成|上线|发布)/;
 const notAnAction = /禁止|不(?:得|许|能|要|允许|可|应|代|由|改稿|实施|开发|制作|实现|编码|写代码|做实现)|无需|避免|防止|严禁|未(?:经|完成)|尚未|如果|假设|例如|举例|示例|反例|测试用例|是否|[?？]/;
 const scopes = value => Array.isArray(value) ? value : [];
@@ -32,6 +32,15 @@ function isReview(text) {
 
 function requestsWork(clause) {
   return !isReview(clause) && implementation.test(clause);
+}
+
+// Retain the request before a reference to prior work ("修复已上线页面").
+// Only normalize plans: in a delivery message "已完成" is itself evidence.
+function currentPlan(epic) {
+  const text = [epic.title, epic.goal, epic.arch_spec].join('\n');
+  const history = /已经?(?:完成|加载|交付|部署|上线|修复|实现|开发).*?(?=本次|这次|现需|$)/g;
+  const subject = /(?:修复|开发|实现|实施|编码)(?=方案|建议|思路|计划|效果|结果|记录|状态)/g;
+  return actionClauses(text).map(clause => clause.replace(history, '').replace(subject, ''));
 }
 
 const implementationFile = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|css|s[ac]ss|less|go|py|rb|java|kt|rs|swift|c|cc|cpp|h|hpp|php|cs|sql|sh|ps1|lua|dart|jsonc?|ya?ml|toml|ini|conf|properties|xml|svg|fig|sketch|psd|ai|png|jpe?g|webp|avif|pdf)$/i;
@@ -65,16 +74,14 @@ function isExecution(t) {
 
   // A submitted implementation is stronger evidence than a word in its
   // title ("只读视图"). Review reports still cannot cover source changes.
+  if (t.delivery_kind === 'code' && t.branch_name && t.commit_sha) {
+    const scope = scopes(t.file_scope);
+    if (scope.some(file => !/\.(?:md|txt|rst)$/i.test(file))) return true;
+  }
   const title = actionClauses(t.title);
   const work = title.some(requestsWork);
   const reviewOnly = /^(?:只读(?:审查|核查|复核|评审)|仅审|仅评审|read[ -]only)/i;
-  if (!work && (reviewOnly.test(t.description) || title.some(line => reviewOnly.test(line)))) return false;
-  if (t.delivery_kind === 'code' && t.branch_name && t.commit_sha) {
-    const scope = scopes(t.file_scope);
-    const documentsOnly = scope.length > 0 && scope.every(file => /\.(?:md|txt|rst)$/i.test(file));
-    return work || !title.some(isReview) || !documentsOnly;
-  }
-  if (!work && title.some(isReview)) return false;
+  if (!work && (reviewOnly.test(t.description) || title.some(isReview))) return false;
   if (t.delivery_kind === 'code') return true;
   const protectedDelivery = t.approval_state === 'approved' && scopes(t.evidence?.artifact_refs).length > 0;
   return protectedDelivery || work || ['writer','ui_design','visual_design'].includes(t.assignee_role);
@@ -230,7 +237,7 @@ function latestReport(db, id) {
 const remedy = '按最新业主决定暂停冲突写入、保留成果，交总控核实范围，正式派执行单，核对交付版本并独立验收后再终审。';
 
 function checkDelivery(epic, tasks, exception, message, finalizing, add) {
-  const plan = actionClauses([epic.title, epic.goal, epic.arch_spec].join('\n'));
+  const plan = currentPlan(epic);
   const soloPlan = plan.some(line => solo.test(line));
   if (soloPlan && !exception.length && !tasks.length) {
     add('SOLO_PLAN', '立项指定负责人或总控独自实施。' + remedy);
