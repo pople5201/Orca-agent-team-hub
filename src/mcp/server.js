@@ -76,7 +76,7 @@ export const TOOLS = [
   {
     name: 'team_status',
     description:
-      'Inspect live project status, epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
+      'Inspect live project status, role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -721,6 +721,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                 ...result,
                 mcp_runtime: {
                   version: SERVER_INFO.version,
+                  governance_checks: true,
                   pid: process.pid,
                   tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,

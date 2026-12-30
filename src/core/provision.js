@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   getProjectDbById,
   getProjectDbForWorktree,
+  getTeamHubHome,
   readRegistry,
   registerProjectAtomically,
   resolveProjectLocation,
@@ -19,6 +21,7 @@ import { SPECIALISTS } from './governance.js';
 import { webAddress } from './lead-routing.js';
 import { canonicalChatId } from './context-monitor.js';
 import { TeamHubError } from './engine.js';
+import { workspaceGuidance } from './workspace-guidance.js';
 
 /**
  * Zero-CLI-friction Project & Dynamic Member Provisioning Engine.
@@ -503,9 +506,38 @@ export async function bindWorktreeToRole({
     project_id: entry.projectId,
     project_name: entry.location.name,
     repo_root: entry.location.repoRoot,
+    ...(!templateId && ['lead','pm'].includes(normalizedRole) ? syncGuidance(entry, env) : {}),
     member,
     dep_sync: depSync,
   };
+}
+
+function syncGuidance(entry, env) {
+  const project = readRegistry(env).projects?.[entry.projectId];
+  if (!project) return { guidance: [{ status: 'skipped', reason: '无法核实登记项目' }] };
+  const backup = path.join(fs.realpathSync(getTeamHubHome(env)), 'guidance-backups', randomUUID());
+  const guidance = workspaceGuidance(entry.db, project, { action: 'apply', backup });
+  return { guidance, ...(guidance.some(item => item.status === 'updated') ? { guidance_backup: backup } : {}) };
+}
+
+// Both native and Git creation must commit the selection before computing PM duties.
+export async function finishTeamProvision(projectId, template, selected, env = process.env, now = utcNow()) {
+  const entry = await getProjectDbById(projectId, { env, now });
+  if (!entry) throw new TeamHubError('NOT_FOUND', '未找到建队账本。');
+  const chosen = new Set(selected.map(s => s.role));
+  const omitted = template.roles.map(item => item.role).filter(role => !chosen.has(role));
+  if (omitted.length) {
+    runImmediateTransaction(entry.db, db => {
+      const prior = db.prepare("SELECT value FROM meta WHERE key='removed_roles'").get();
+      const removed = new Set(JSON.parse(prior?.value || '[]'));
+      for (const role of omitted) removed.add(role);
+      for (const role of chosen) removed.delete(role);
+      db.prepare(`INSERT INTO meta (key,value,updated_at) VALUES ('removed_roles',?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+        .run(JSON.stringify([...removed]), now);
+    });
+  }
+  return syncGuidance(entry, env);
 }
 
 function validateGitRepoReady(repoPath) {
@@ -642,43 +674,12 @@ export async function provisionGitTeamProject({
     members.push({ ...bound.member, reused: wt.reused, branch: wt.branch });
   }
 
-  // When the user explicitly chose a subset of template roles (e.g. unchecked `lead` to run
-  // 2-tier merged PM governance), mark unselected template roles in `removed_roles` so they
-  // don't reappear as unprovisioned ghost cards or block merged PM governance mode.
-  if (projectId && Array.isArray(roles) && roles.length > 0) {
-    const selectedSet = new Set(requestedRoleSpecs.map((s) => s.role));
-    const omittedTemplateRoles = tpl.roles
-      .map((r) => r.role)
-      .filter((r) => !selectedSet.has(r));
-    if (omittedTemplateRoles.length > 0) {
-      const entry = await getProjectDbById(projectId, { env, now: nowIso });
-      if (entry) {
-        runImmediateTransaction(entry.db, (db) => {
-          const row = db.prepare(`SELECT value FROM meta WHERE key = 'removed_roles'`).get();
-          let existing = [];
-          if (row?.value) {
-            try {
-              const parsed = JSON.parse(row.value);
-              if (Array.isArray(parsed)) existing = parsed;
-            } catch {
-              existing = [];
-            }
-          }
-          const merged = [...new Set([...existing, ...omittedTemplateRoles])].filter(
-            (r) => !selectedSet.has(r)
-          );
-          db.prepare(
-            `INSERT INTO meta (key, value, updated_at) VALUES ('removed_roles', ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-          ).run(JSON.stringify(merged), nowIso);
-        });
-      }
-    }
-  }
+  const guidance = await finishTeamProvision(projectId, tpl, requestedRoleSpecs, env, nowIso);
 
   return {
     project_id: projectId,
     name: repoName,
+    ...guidance,
     template_id: tpl.id,
     repo_root: repoRoot,
     worktrees_base: wtBase,
@@ -947,6 +948,8 @@ export async function updateMemberProfile({
   return {
     project_id: projectId,
     model_config_changed: modelConfigChanged,
+    ...(enabled != null && updated.enabled !== previousProfile?.enabled &&
+      ['lead','pm'].includes(normalizedRole) ? syncGuidance(entry, env) : {}),
     member: {
       ...getRoleMeta(normalizedRole),
       ...updated,
@@ -1124,6 +1127,7 @@ export async function removeMemberFromProject({
     deleted: true,
     project_id: projectId,
     role: normalizedRole,
+    ...(normalizedRole === 'lead' ? syncGuidance(entry, env) : {}),
     worktree_path: removed.worktree_path,
     orca_workspace_id: removed.orca_workspace_id,
     worktree_removed: worktreeRemoved,

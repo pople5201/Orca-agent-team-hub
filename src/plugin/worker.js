@@ -72,6 +72,7 @@ import {
   bindWorktreeToRole,
   deleteTeamProject,
   ensureOnDemandMember,
+  finishTeamProvision,
   inspectGitRepoBaseRef,
   provisionGitTeamProject,
   removeMemberFromProject,
@@ -708,7 +709,7 @@ async function resolveMemberOrcaWorkspaceId(orca, projectId, role) {
   return { workspaceId: null, member, path: member.worktree_path };
 }
 
-function buildRoleStartupPrompt(memberOrRole, worktreePath, extraPrompt = '') {
+export function buildRoleStartupPrompt(memberOrRole, worktreePath, extraPrompt = '') {
   const member =
     typeof memberOrRole === 'string'
       ? { role: memberOrRole, ...(getRoleMeta(memberOrRole) || {}) }
@@ -721,7 +722,7 @@ function buildRoleStartupPrompt(memberOrRole, worktreePath, extraPrompt = '') {
   if (role === 'retro') {
     base = `Team-Hub 独立复盘（worktree_path: ${worktreePath}）。请用 team_status 核对待复盘批次。`;
   } else if (role === 'lead') {
-    base = `已进入 Team-Hub 总负责人 (${label} / lead) 工作区（worktree_path: ${worktreePath}）。请先调用 team_status 查看当前项目状态、团队成员配置与架构规范，然后与我对齐目标并由你立项（epic_manage）交付给总控 pm；所有汇总与拍板问题统一由你向我汇报。`;
+    base = `已进入 Team-Hub 总负责人 (${label} / lead) 工作区（worktree_path: ${worktreePath}）。请先调用 team_status 查看当前项目状态、团队成员配置与架构规范。仅评审时直接给出你的判断。需要实施时对齐目标后用 epic_manage 立项交给总控 pm。所有汇总与拍板问题统一由你向我汇报。`;
   } else if (role === 'pm') {
     if (member.merged_governance) {
       base = `已进入 Team-Hub 总控兼负责人 (${label} / pm) 工作区（worktree_path: ${worktreePath}）。当前项目未配置独立总负责人 (lead)，已自动开启「精简双层模式」：请先调用 team_status 查看当前项目状态、团队成员与决策清单，可直接与我对齐目标、调用 epic_manage(create/finalize_review) 立项与终审、用 decision_record 记录架构规范与否决红线、拆单派发给执行者并合并验收，完成后直接向我汇报。`;
@@ -741,7 +742,7 @@ function buildRoleStartupPrompt(memberOrRole, worktreePath, extraPrompt = '') {
   return extraPrompt ? `${base}\n\n补充任务：${extraPrompt}` : base;
 }
 
-function buildRoleHandoffMessage(
+export function buildRoleHandoffMessage(
   member,
   worktreePath,
   note,
@@ -1743,7 +1744,7 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
                 role: 'pm',
                 dedupKey: `epic:${ev.epic_id}:created`,
                 subject: `新 Epic 立项：${ev.epic_id}`,
-                note: `总负责人已立项 ${ev.epic_id}「${payload.title || ''}」（集成分支：${payload.integration_branch || ''}）。请立即调用 team_status 读取 arch_spec 与决策清单，按可验收结果拆单，代码任务再初始化集成分支。`,
+                note: `已立项 ${ev.epic_id}「${payload.title || ''}」（集成分支：${payload.integration_branch || ''}）。请调用 team_status 读取 arch_spec、决策和分工提醒。纯评审由负责人亲审，确认实施范围后按可验收结果拆单，代码任务再初始化集成分支。`,
                 triggerEventId: ev.id,
               });
             }
@@ -1848,7 +1849,7 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
                     : `死锁单待裁决：${ev.task_id}`,
                 note:
                   ev.event_type === 'EPIC_READY_FOR_LEAD'
-                    ? `Epic ${ev.epic_id} 所有工单已完成，请终审并向用户汇报成果。`
+                    ? `Epic ${ev.epic_id} 工单已合并。请核对分工提醒、派工与独验证据，按原件复验后终审汇报。`
                     : `工单 ${ev.task_id} 触发升级（NEEDS_LEAD），请查看上下文并通过 task_arbitrate(action="resolve") 裁决${mergedPm ? '（如需用户拍板可调用 decision_record(action="ask_human")）' : ''}。`,
                 triggerEventId: ev.id,
                 urgent: true,
@@ -2175,7 +2176,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
               role: 'pm',
               dedupTag: `epic:${ep.id}:open`,
               subject: `存量 Epic 待拆单：${ep.id}`,
-              note: `存量巡检发现 ${ep.id}「${ep.title}」已立项但尚未拆解工单（tasks=0）。请立即调用 team_status 读取 arch_spec 与决策清单，按验收目标拆单，涉及代码时再初始化集成分支。`,
+              note: `存量巡检发现 ${ep.id}「${ep.title}」已立项且无工单。请调用 team_status 读取 arch_spec 与决策清单。纯评审由负责人亲审，明确实施时按验收目标派单。`,
             });
           }
         } else if (ep.status === 'READY_FOR_LEAD') {
@@ -2183,7 +2184,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
             role: topGovBacklogRole, epicId: ep.id,
             dedupTag: `epic:${ep.id}:ready`,
             subject: `Epic 待终审：${ep.id}`,
-            note: `Epic ${ep.id}「${ep.title}」所有工单已完成，请终审并向用户汇报。`,
+            note: `Epic ${ep.id}「${ep.title}」工单已合并，请核对分工提醒、派工与独验证据，按原件复验后终审汇报。`,
           });
         }
       }
@@ -2424,6 +2425,7 @@ export default async function activate(orca) {
         epicId,
         sweep,
         includeEvents: false,
+        inspectTrees: true,
       });
 
       // Enrich members with live Orca workspace, open tabs with human previews, primary session info, read-only context K, and config/MCP drift
@@ -2656,6 +2658,7 @@ export default async function activate(orca) {
             name: projectName,
             template_id: tpl.id,
             mode: 'orca_native',
+            ...await finishTeamProvision(projectId, tpl, roleSpecs),
             members,
           };
         } else {

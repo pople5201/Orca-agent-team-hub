@@ -337,6 +337,7 @@
         <div class="kpi"><div class="kpi-val danger" id="kLead">0</div><div class="kpi-lbl">待裁决</div></div>
       </div>
 
+      <div id="governanceWarnings" role="status"></div>
       <div id="epicBox"></div>
 
       <div class="tabs">
@@ -499,9 +500,12 @@
         return value === undefined ? {} : JSON.parse(JSON.stringify(value));
       }
 
-      function showProvisionNotice(text, layout) {
+      function showProvisionNotice(text, result) {
+        const layout = result.worktree_layout;
+        const guidance = result.guidance?.find(item => item.status === 'skipped');
         const issue = layout?.error || layout?.failed?.[0]?.reason || layout?.skipped?.[0]?.reason;
-        showNotice(issue ? text + '。工作区层级待处理（' + issue + '）' : text, Boolean(issue));
+        if (guidance) text += '。岗位指引已跳过（' + guidance.reason + '）';
+        showNotice(issue ? text + '。工作区层级待处理（' + issue + '）' : text, Boolean(issue || guidance));
       }
 
       function getAgents() {
@@ -720,7 +724,7 @@
             const created = await orca.plugin.request('team-hub.provisionProject', payload, { timeoutMs: 90000 });
             ui.showWizard = false;
             ui.selectedProjectId = created.project_id;
-            showProvisionNotice('已准备 ' + (created.members?.length || 0) + ' 个团队工作区', created.worktree_layout);
+            showProvisionNotice('已准备 ' + (created.members?.length || 0) + ' 个团队工作区', created);
             await loadAll();
           } catch (err) {
             showNotice('创建失败：' + (err?.message || String(err)), true);
@@ -1267,6 +1271,8 @@
       }
 
       function renderEmpty() {
+        document.getElementById('governanceWarnings').textContent = '';
+        delete document.getElementById('governanceWarnings').dataset.previous;
         document.getElementById('kProg').textContent = '0';
         document.getElementById('kRev').textContent = '0';
         document.getElementById('kMerged').textContent = '0';
@@ -1274,6 +1280,18 @@
         document.getElementById('epicBox').innerHTML = '';
         document.getElementById('content').innerHTML =
           '<div class="empty">使用上方「一键新建团队项目」选定模板与默认模型后，点总负责人（Lead）的「启动对话」即可直接开工。</div>';
+      }
+
+      function renderGovernanceWarnings(items) {
+        const warnings = document.getElementById('governanceWarnings');
+        const notices = items.map(item =>
+          '<div class="inline-alert warn"><strong>分工提醒 · ' + esc(item.epic_id) +
+          (item.task_id ? ' · ' + esc(item.task_id) : '') + '</strong><br>' + esc(item.message) + '</div>'
+        ).join('');
+        if (notices !== warnings.dataset.previous) {
+          warnings.innerHTML = notices;
+          warnings.dataset.previous = notices;
+        }
       }
 
       function render({ skipEpicIfEditing = false } = {}) {
@@ -1284,6 +1302,7 @@
         document.getElementById('kMerged').textContent = String(c.MERGED || 0);
         document.getElementById('kLead').textContent = String(c.NEEDS_LEAD || 0);
 
+        renderGovernanceWarnings(ui.board.governance_warnings || []);
         const epics = ui.board.epics || [];
         const epicBox = document.getElementById('epicBox');
         if (skipEpicIfEditing && isActivelyEditingInside(epicBox)) {
@@ -1351,13 +1370,14 @@
             appBtn.onclick = async () => {
               try {
                 const note = document.getElementById('panelEpicNote')?.value || '';
-                await orca.plugin.request('team-hub.reviewEpic', {
+                const result = await orca.plugin.request('team-hub.reviewEpic', {
                   projectId: ui.selectedProjectId,
                   epicId: e.id,
                   verdict: 'approve',
                   note,
                 });
-                showNotice('Epic 已通过');
+                const issue = result.governance_warnings?.[0];
+                showNotice(issue ? '已登记通过，分工待核。' + issue.message : 'Epic 已通过', Boolean(issue));
                 await loadAll();
               } catch (err) {
                 showNotice(err?.message || String(err), true);
@@ -2100,7 +2120,7 @@
                   manualOnly: false,
                 }, { timeoutMs: 30000 });
                 ui.showAddCustom = false;
-                showProvisionNotice('已创建自定义角色 ' + (label || role), added.worktree_layout);
+                showProvisionNotice('已创建自定义角色 ' + (label || role), added);
                 await loadAll();
               } catch (err) {
                 showNotice(err?.message || String(err), true);
@@ -2135,7 +2155,7 @@
                   preferredEffort: mem?.preferred_effort || '',
                   preferredSurface: mem?.preferred_surface || 'chat',
                 }), { timeoutMs: 30000 });
-                showProvisionNotice('已创建 ' + (mem?.label || role) + ' 工作区', added.worktree_layout);
+                showProvisionNotice('已创建 ' + (mem?.label || role) + ' 工作区', added);
                 await loadAll();
               } catch (err) {
                 showNotice(err?.message || String(err), true);

@@ -429,6 +429,7 @@ const DASHBOARD_HTML = `<!doctype html>
     </section>
 
     <section class="roster" id="roster"></section>
+    <section id="governanceWarnings" role="status"></section>
     <section id="epicBanner"></section>
 
     <nav class="tabs">
@@ -619,6 +620,7 @@ const DASHBOARD_HTML = `<!doctype html>
     function renderEmpty() {
       document.getElementById('roster').innerHTML = '';
       document.getElementById('epicBanner').innerHTML = '';
+      document.getElementById('governanceWarnings').innerHTML = '';
       document.getElementById('tab-board').innerHTML =
         '<div class="empty">尚无项目写入 Team-Hub 账本。<br/>请先在目标仓库执行 <code>scripts/init-worktrees.sh</code> 并通过 MCP 调用 <code>team_status</code>。</div>';
     }
@@ -991,6 +993,10 @@ const DASHBOARD_HTML = `<!doctype html>
     }
 
     function renderEpicBanner() {
+      document.getElementById('governanceWarnings').innerHTML = (state.board.governance_warnings || []).map(item =>
+        '<div class="epic-banner"><strong class="pill amber">分工提醒 · ' + esc(item.epic_id) +
+        (item.task_id ? ' · ' + esc(item.task_id) : '') + '</strong> ' + esc(item.message) + '</div>'
+      ).join('');
       const container = document.getElementById('epicBanner');
       const epics = state.board.epics || [];
       if (epics.length === 0) {
@@ -1040,11 +1046,12 @@ const DASHBOARD_HTML = `<!doctype html>
         approveBtn.onclick = async () => {
           try {
             const note = document.getElementById('epicReviewNote')?.value || '';
-            await api('/api/projects/' + encodeURIComponent(state.projectId) + '/epics/' + encodeURIComponent(focusEpic.id) + '/review', {
+            const result = await api('/api/projects/' + encodeURIComponent(state.projectId) + '/epics/' + encodeURIComponent(focusEpic.id) + '/review', {
               method: 'POST',
               body: JSON.stringify({ verdict: 'approve', note }),
             });
-            showToast('Epic 已通过人工终审');
+            const issue = result.governance_warnings?.[0];
+            showToast(issue ? '已登记通过，分工待核。' + issue.message : 'Epic 已通过人工终审', Boolean(issue));
             await loadProjects();
           } catch (err) {
             showToast(err.message, true);
