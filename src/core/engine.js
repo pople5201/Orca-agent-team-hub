@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { PURPOSES, purposeOf, journalOnly, occurrence, superseded, previousDelivery, knownDecision, priorWork } from './notification-policy.js';
 import fs from 'node:fs';
 import {
   canonicalChatId,
@@ -272,6 +273,21 @@ export function enqueuePendingDelivery(
       cleanTargetSession = reportAddress(db, { taskId: ev.task_id, epicId: ev.epic_id });
     }
   }
+  const row = { target_role:normRole, target_session_id:cleanTargetSession,
+    trigger_event_id:triggerEventId, dedup_key:cleanDedup, created_at:nowIso };
+  const intent = occurrence(db,row);
+  if (intent?.silent) return { id:null, coalesced:true, recorded:true };
+  const prior = previousDelivery(db,row,intent);
+  if (prior) {
+    // A manual summary can enrich an unsent automatic prompt. Never overwrite
+    // an unknown receipt or turn a recorded result into another dispatch.
+    if (prior.status === 'QUEUED' && !prior.attempts && cleanDedup.startsWith('notify:') &&
+        !prior.dedup_key.startsWith('notify:') && intent.kind === 'final' && !prior.body.includes(cleanBody)) {
+      db.prepare('UPDATE pending_deliveries SET body=?, updated_at=? WHERE id=?')
+        .run(prior.body + '\n' + cleanBody, nowIso, prior.id);
+    }
+    return { id:prior.id, coalesced:true, recorded:true };
+  }
   const urgentInt = urgent ? 1 : 0;
   // Never allow rotate_requested=1 for governance roles even in queue rows
   const rotateInt = rotateRequested && !isGovernanceRole(normRole) ? 1 : 0;
@@ -285,7 +301,7 @@ export function enqueuePendingDelivery(
          ORDER BY id DESC LIMIT 1`
       )
       .get(normRole, cleanDedup, cleanTargetSession);
-    if (existing) {
+    if (existing && !intent?.tag) {
       db.prepare(
         `UPDATE pending_deliveries
          SET trigger_event_id = COALESCE(?, trigger_event_id),
@@ -364,13 +380,21 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
 
   for (const row of rows) {
     const key = String(row.dedup_key || '');
-    let obsolete = false;
+    // Also cover pre-upgrade rows and web drains. Leave uncertain receipts
+    // untouched until the original inbox has been checked.
+    if (row.last_error === 'receipt_unknown') { keptRows.push(row); continue; }
+    const intent = occurrence(db,row);
+    let obsolete = Boolean(intent?.silent || superseded(db,intent) || previousDelivery(db,row,intent));
+    if (!obsolete && key.startsWith('notify:') && ['final','decision','blocker','result'].includes(intent?.kind)) {
+      keptRows.push(row);
+      continue;
+    }
 
     const mSubmit = key.match(/^(?:task:(TASK-\d+):submitted|reconcile:review:(TASK-\d+))/);
     if (mSubmit) {
       const tid = mSubmit[1] || mSubmit[2];
       const t = taskStatusMap.get(tid);
-      if (!t || ['APPROVED', 'MERGED', 'CANCELLED'].includes(t.status)) {
+      if (!t || t.status !== 'IN_REVIEW') {
         obsolete = true;
       }
     }
@@ -390,7 +414,7 @@ export function pruneObsoleteQueuedDeliveries(db, targetRole, { nowIso = utcNow(
     if (!obsolete && mEpicReady) {
       const eid = mEpicReady[1] || mEpicReady[2];
       const ep = epicStatusMap.get(eid);
-      if (!ep || ['APPROVED', 'ARCHIVED'].includes(ep.status)) {
+      if (!ep || ep.status !== 'READY_FOR_LEAD') {
         obsolete = true;
       }
     }
@@ -603,6 +627,7 @@ export function createHumanDecision(
     epicId = null,
     role = 'lead',
     source = 'auto_chat_detect',
+    state = null,
     sessionId = null,
     sourceKey = null,
     question,
@@ -626,10 +651,27 @@ export function createHumanDecision(
     }
   }
 
-  const id = nextSequenceId(db, 'human_decisions', 'HDEC');
   const cleanOptions = Array.isArray(options)
     ? options.map((o) => String(o || '').trim()).filter(Boolean).slice(0, 6)
     : [];
+  const cleanContext = String(context || '').trim().slice(0,1500);
+  if (source === 'mcp_explicit' && !cleanKey) {
+    // Explicit approval gates retain their own unique source key and options.
+    const repeated = db.prepare(`SELECT * FROM human_decisions WHERE source='mcp_explicit'
+      AND source_key IS NULL AND status='PENDING' AND epic_id IS ? AND role=? AND session_id IS ?
+      AND question=? AND options_json=? AND context=? LIMIT 1`).get(epicId,normRole,sessionId,
+      cleanQuestion.slice(0,500),JSON.stringify(cleanOptions),cleanContext);
+    if (repeated) return { created:false, decision:hydrateHumanDecisionRow(repeated) };
+  }
+  if (source === 'auto_chat_detect') {
+    const referenced = knownDecision(db,{question:cleanQuestion, context, epicId, role:normRole, sessionId, state});
+    if (referenced) return { created:false, covered:true, decision:hydrateHumanDecisionRow(referenced) };
+    const pending = db.prepare(`SELECT * FROM human_decisions WHERE source='auto_chat_detect'
+      AND status='PENDING' AND role=? AND session_id IS ? AND epic_id IS ? AND question=? AND context=? AND options_json=? LIMIT 1`)
+      .get(normRole,sessionId,epicId,cleanQuestion.slice(0,500),cleanContext,JSON.stringify(cleanOptions));
+    if (pending) return { created:false, decision:hydrateHumanDecisionRow(pending) };
+  }
+  const id = nextSequenceId(db, 'human_decisions', 'HDEC');
   const normSource = source === 'mcp_explicit' ? 'mcp_explicit' : 'auto_chat_detect';
 
   db.prepare(
@@ -646,7 +688,7 @@ export function createHumanDecision(
     cleanKey,
     cleanQuestion.slice(0, 500),
     JSON.stringify(cleanOptions),
-    String(context || '').trim().slice(0, 1500),
+    cleanContext,
     nowIso
   );
 
@@ -1960,12 +2002,12 @@ export async function recordDecision({
         nowIso,
       });
       touchHeartbeat(db, identity, { status: 'waiting_human', nowIso });
-      return res.decision;
+      return res;
     });
     return {
       identity,
-      human_decision: created,
-      note: '已向用户发出强提醒（桌面弹窗 + 状态栏红标 + 置顶决策横幅），等待用户拍板回复。',
+      human_decision: created.decision,
+      note: created.created ? '已记录拍板请求，等待用户回复。' : '同一拍板请求已在等待处理，未重复提醒。',
     };
   }
 
@@ -2119,7 +2161,7 @@ export async function recordDecision({
  * Tool 4: `task_create` (`pm` only)
  */
 export async function createTask({
-  deliveryKind, originEventId = null, decisionScope = 'routine',
+  deliveryKind, originEventId = null, decisionScope = 'routine', workKey = null,
   worktreePath,
   epicId,
   title,
@@ -2232,6 +2274,16 @@ export async function createTask({
     const kind = deliveryKind ?? (onDemand ? 'artifact' : defaultDelivery(getProjectTemplateId(db), normalizedAssignee));
     if (!['code','artifact'].includes(kind)) throw new TeamHubError('INVALID_INPUT', '请选择 code 或 artifact。');
     if (originEventId != null) originByEvent(db, originEventId, epicId, null);
+    if (workKey != null && (typeof workKey !== 'string' || !workKey.trim() || workKey.length > 128)) {
+      throw new TeamHubError('INVALID_INPUT','work_key 须为 1 至 128 个字符。');
+    }
+    if (scope === 'routine' && !cleanDeps.length && !rotateSession && !memberManual) {
+      const prior = priorWork(db, { epicId, originEventId, key:workKey?.trim(), role:normalizedAssignee,
+        title:String(title).trim(), description:String(description).trim(), kind, files:cleanScope,
+        criteria:String(acceptanceCriteria||'').trim(), priority,maxRetries,reqShot,autoDispatch });
+      if (prior?.conflict) throw new TeamHubError('INVALID_INPUT','该结果已建单。请在原单补充进度，独立成果使用不同 work_key。');
+      if (prior) return { ...hydrateSingleTask(db,prior.id), lease_token:null, reused:true };
+    }
     const id = nextSequenceId(db, 'tasks', 'TASK');
     if (cleanDeps.includes(id) || hasDependencyCycle(db, id, cleanDeps)) {
       throw new TeamHubError(
@@ -2293,7 +2345,7 @@ export async function createTask({
         title,
         assignee_role: normalizedAssignee,
         depends_on: cleanDeps, delivery_kind: kind, origin_event_id: originEventId,
-        decision_scope: scope, on_demand:onDemand,
+        decision_scope: scope, on_demand:onDemand, work_key:workKey?.trim() || null,
         auto_dispatch: Boolean(autoDispatch),
         requires_screenshot: Boolean(reqShot),
         rotate_session: Boolean(rotateSession),
@@ -3428,6 +3480,14 @@ export async function arbitrateTask({
   return { identity, ...resolved };
 }
 
+function validateNotice(purpose,reasonKey) {
+  if ((purpose != null && !PURPOSES.includes(purpose)) ||
+      (reasonKey != null && (typeof reasonKey !== 'string' || !reasonKey.trim() || reasonKey.length > 128)) ||
+      (purpose === 'resolved' && !reasonKey)) {
+    throw new TeamHubError('INVALID_INPUT','请使用有效的通知用途和事由编号。解除阻塞须引用原 reason_key。');
+  }
+}
+
 /**
  * Tool 11: `notify_role` (Active handoff wake & notification to another team role).
  *
@@ -3442,6 +3502,7 @@ export async function arbitrateTask({
  */
 export async function notifyRole({
   sourceSessionId, replyToEventId = null, retroBatchId = null, findings = undefined,
+  purpose = null, reasonKey = null,
   worktreePath,
   targetRole,
   message,
@@ -3479,6 +3540,7 @@ export async function notifyRole({
   const entry = await getProjectDbForWorktree(worktreePath, { role: identity.role, env, now: nowIso });
   assertAgySeoForeground(identity, 'notify_role', entry.db);
 
+  validateNotice(purpose,reasonKey);
   const notification = runImmediateTransaction(entry.db, (db) => {
     const mergedPm = isMergedPmGovernance(db);
     let effectiveTarget = normalizedTarget;
@@ -3553,6 +3615,10 @@ export async function notifyRole({
     const source = effectiveTarget === 'pm' ? leadSource(db, identity, env, sourceSessionId) : null;
     const recipient = effectiveTarget === 'lead'
       ? reportAddress(db, { epicId: resolvedEpicId, taskId, replyTo: replyToEventId }) : null;
+    const task = taskId && db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+    const kind = purposeOf({purpose,target_role:effectiveTarget,from_role:identity.role,
+      rerouted_from:reroutedFrom,message:cleanMsg,urgent,rotate_session:rotateSession,retro_batch_id:retroBatchId},task,mergedPm);
+    const silent = journalOnly(kind,effectiveTarget);
     const eventId = recordEvent(db, {
       epicId: resolvedEpicId,
       taskId: taskId || null,
@@ -3560,7 +3626,8 @@ export async function notifyRole({
       actorSource: identity.source,
       eventType: 'ROLE_NOTIFY_REQUESTED',
       payload: {
-        queued: true, reply_to_event_id: replyToEventId, retro_batch_id: retroBatchId,
+        queued: !silent, recorded: true, purpose:kind, reason_key:reasonKey?.trim() || null,
+        reply_to_event_id: replyToEventId, retro_batch_id: retroBatchId,
         ...(source ? { source_session_id: source } : {}),
         from_role: identity.role,
         target_role: effectiveTarget,
@@ -3570,7 +3637,7 @@ export async function notifyRole({
         urgent: Boolean(urgent),
         rotate_session: Boolean(rotateSession),
         target_manual_only: targetManual,
-        delivery_mode: deliveryMode,
+        delivery_mode: silent ? 'recorded' : deliveryMode,
       },
       nowIso,
     });
@@ -3580,15 +3647,16 @@ export async function notifyRole({
     const recommendations = proposals.map(p => '\n' + p.id + ' · ' + p.suggestion +
       (p.status === 'PM_REVIEW' ? '，由总控审阅后决定是否采纳。' : '，等待业主拍板。')).join('');
     const hint = source ? `\n回报时引用 reply_to_event_id=${eventId}。新拆工单可带 origin_event_id=${eventId}。` : '';
-    enqueuePendingDelivery(db, {
+    const delivery = !silent && enqueuePendingDelivery(db, {
       targetRole: effectiveTarget, targetSessionId: recipient, triggerEventId: eventId,
       dedupKey: `notify:${eventId}`, subject: `来自 ${context} 的交接`,
       body: `${cleanMsg}（发起方 ${context}）${hint}${recommendations}`, urgent, rotateRequested: rotateSession, nowIso,
     });
     touchHeartbeat(db, identity, { status: 'online', nowIso });
 
+    const disposition = silent || !delivery.id ? 'recorded' : delivery.coalesced ? 'coalesced' : 'queued';
     return {
-      event_id: eventId,
+      event_id: eventId, purpose:kind, reason_key:reasonKey?.trim() || null, disposition,
       from_role: identity.role,
       target_role: effectiveTarget,
       rerouted_from: reroutedFrom,
@@ -3597,7 +3665,7 @@ export async function notifyRole({
       target_provisioned: Boolean(targetMember?.provisioned),
       target_worktree_path: targetMember?.worktree_path || null,
       target_manual_only: targetManual,
-      delivery_mode: deliveryMode,
+      delivery_mode: disposition === 'queued' ? deliveryMode : disposition,
       epic_id: resolvedEpicId,
       task_id: taskId || null,
       message: cleanMsg,
@@ -3608,8 +3676,33 @@ export async function notifyRole({
   });
 
   const warnings = notification.epic_id && isGovernanceRole(identity.role)
-    ? checkEpic(entry.db, notification.epic_id, { report: cleanMsg, inspectTrees: true }) : [];
+    ? checkEpic(entry.db, notification.epic_id, { report: cleanMsg,
+        inspectTrees: notification.disposition === 'queued' || Boolean(entry.db.prepare(
+          "SELECT 1 FROM tasks WHERE epic_id=? AND decision_scope!='routine' LIMIT 1"
+        ).get(notification.epic_id)) }) : [];
   return { identity, notification, governance_warnings: warnings };
+}
+
+// Keep a panel operator distinct from the PM and the initiating Lead.
+// Plain recovery buttons have no task context and keep their explicit behavior.
+export function enqueuePanelNotice(db, { role, note, subject, taskId, epicId, purpose, reasonKey, nowIso }) {
+  const target = normalizeRole(role);
+  const task = taskId && db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+  if (!target || !String(note || '').trim() || (taskId && !task) || (task && epicId && task.epic_id !== epicId) ||
+      (epicId && !db.prepare('SELECT 1 FROM epics WHERE id=?').get(epicId))) {
+    throw new TeamHubError('INVALID_INPUT','请核对目标项目、任务和岗位。');
+  }
+  if (task && held(task) && isWorkerRole(target)) throw new TeamHubError('APPROVAL_REQUIRED','该工单尚未获准派发。');
+  validateNotice(purpose,reasonKey);
+  const scopedEpic = epicId || task?.epic_id || null;
+  const recipient = target === 'lead' && scopedEpic ? reportAddress(db,{epicId:scopedEpic,taskId}) : null;
+  const payload = {from_role:'human', target_role:target, message:note, reason_key:reasonKey?.trim() || null};
+  const kind = purposeOf({...payload,purpose},task,isMergedPmGovernance(db));
+  const silent = journalOnly(kind,target);
+  const eventId = recordEvent(db,{epicId:scopedEpic,taskId,actorRole:'human',actorSource:'orca_panel',
+    eventType:'ROLE_NOTIFY_REQUESTED', payload:{...payload,purpose:kind,recorded:true,queued:!silent},nowIso});
+  return silent ? {recorded:true} : enqueuePendingDelivery(db,{targetRole:target,targetSessionId:recipient,
+    triggerEventId:eventId,dedupKey:'notify:'+eventId,subject,body:note,nowIso});
 }
 
 /**

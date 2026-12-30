@@ -1861,7 +1861,7 @@
               try {
                 await orca.plugin.request('team-hub.setAutoWake', { enabled: next });
                 ui.autoWakeEnabled = next;
-                showNotice(next ? '已开启自动唤醒：立项/派单/提交/合并将自动推送下游对话' : '已暂停自动唤醒（显式 notify_role 仍生效）');
+                showNotice(next ? '已开启自动唤醒，按原单派工、核收和终验，日常进度留在原单' : '已暂停自动唤醒，显式求助仍可投递，进度只留单');
                 render();
               } catch (err) {
                 showNotice(err?.message || String(err), true);
