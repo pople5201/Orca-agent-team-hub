@@ -1,6 +1,6 @@
 import { listOrcaProjectWorktrees, setOrcaWorktreeParent } from './catalog.js';
 import { isGovernanceRole } from './context-monitor.js';
-import { canonicalizePath, getProjectDbById, readRegistry, utcNow } from './db.js';
+import { canonicalizePath, getProjectDbById, readRegistry, runImmediateTransaction, utcNow } from './db.js';
 
 const projectsUpdatingLayout = new Set();
 
@@ -10,7 +10,9 @@ function matchesBinding(member, worktree) {
     (worktree.identity?.key && (boundId === worktree.identity.key || boundId === `identity:${worktree.identity.key}`));
 }
 
-export async function applyOrcaWorktreeLayout({ repoPath, members, layout, roles = null, env = process.env }) {
+export async function applyOrcaWorktreeLayout({
+  repoPath, members, layout, roles = null, env = process.env, onConfirmed,
+}) {
   if (layout !== 'grouped' && layout !== 'flat') throw new Error('工作区层级选项无效。');
 
   const result = { layout, changed: 0, unchanged: 0, skipped: [], failed: [] };
@@ -69,6 +71,7 @@ export async function applyOrcaWorktreeLayout({ repoPath, members, layout, roles
         continue;
       }
     }
+    onConfirmed?.(role, worktree);
     if (role === 'pm') pmReady = true;
   }
   return result;
@@ -85,12 +88,27 @@ export async function applyProjectWorktreeLayout(projectId, { layout = null, rol
     const entry = await getProjectDbById(projectId, { env });
     if (!entry) throw new Error('团队项目账本尚未建立。');
     const members = entry.db.prepare(`
-      SELECT role, worktree_path, orca_workspace_id FROM member_profiles WHERE worktree_path IS NOT NULL
+      SELECT role, worktree_path, orca_workspace_id, on_demand FROM member_profiles WHERE worktree_path IS NOT NULL
     `).all();
     if (members.length === 0) return null;
     const configured = entry.db.prepare(`SELECT value FROM meta WHERE key = 'worktree_layout'`).get();
     const effectiveLayout = layout ?? (configured?.value === 'flat' ? 'flat' : 'grouped');
-    const result = await applyOrcaWorktreeLayout({ repoPath: project.repo_root, members, layout: effectiveLayout, roles, env });
+    const result = await applyOrcaWorktreeLayout({
+      repoPath: project.repo_root, members, layout: effectiveLayout, roles, env,
+      onConfirmed(role, worktree) {
+        // The CLI may discover a fresh worktree before the host's workspace.list.
+        // Remember only a confirmed, stable identity for the requested specialist.
+        if (!roles || isGovernanceRole(role) || !worktree.identity?.key) return;
+        const member = members.find(item => item.role === role);
+        if (!member?.on_demand || member.orca_workspace_id ||
+            project.worktrees?.[role] !== member.worktree_path) return;
+        runImmediateTransaction(entry.db, db => db.prepare(`
+          UPDATE member_profiles SET orca_workspace_id = ?, updated_at = ?
+          WHERE role = ? AND worktree_path = ? AND orca_workspace_id IS NULL
+            AND on_demand = 1 AND enabled = 1 AND manual_only = 0
+        `).run(`identity:${worktree.identity.key}`, utcNow(), role, member.worktree_path));
+      },
+    });
     if (layout && result.changed + result.unchanged > 0) {
       entry.db.prepare(`
         INSERT INTO meta (key, value, updated_at) VALUES ('worktree_layout', ?, ?)

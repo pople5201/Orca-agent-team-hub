@@ -16,6 +16,7 @@ import { groupDeliveries, protectedLeads, recentLeads, reportAddress, selectLead
 import { webChatRound, selectBestMatchingWebTab } from '../src/core/ego-web-bridge.js';
 import { handleJsonRpcMessage } from '../src/mcp/server.js';
 import { maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
+import { applyProjectWorktreeLayout } from '../src/core/worktree-layout.js';
 
 const web = 'https://gemini.google.com/u/0/app/dedicated';
 async function fixture(t, template = 'market_ops', layout = {}) {
@@ -71,7 +72,10 @@ const dir = path.dirname(${JSON.stringify(wt.pm)});
 const file = ${JSON.stringify(layoutFile)};
 const state = JSON.parse(fs.readFileSync(file));
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
-const row = id => ({id, path:path.join(dir, id), parentWorktreeId:state.parents[id] ?? null});
+const row = id => ({
+  id, identity: {key: 'wt2:local:' + id},
+  path: path.join(dir, id), parentWorktreeId: state.parents[id] ?? null,
+});
 if (a[0] === 'skill') {
   process.stdout.write('[ego-browser:skill] end of guide');
 } else if (a[0] === 'nodejs') {
@@ -81,12 +85,14 @@ if (a[0] === 'skill') {
   state.lists++;
   save();
   const worktrees = fs.readdirSync(dir)
-    .filter(id => !state.visibleAfterLaunch || state.launched || id === 'pm')
+    .filter(id => id === 'pm' || !state.visibleAfterLaunch ||
+      (state.launched && state.lists > (state.hiddenLists || 0)))
     .map(row);
   process.stdout.write(JSON.stringify({ok:true,result:{worktrees}}));
 } else if (a[0] === 'worktree' && a[1] === 'set' && a.includes('--parent-worktree')) {
-  const role = a[a.indexOf('--worktree')+1].slice(3);
-  const parent = a[a.indexOf('--parent-worktree')+1].slice(3);
+  const idFor = flag => a[a.indexOf(flag)+1].replace(/^identity:wt2:local:/, '');
+  const role = idFor('--worktree');
+  const parent = idFor('--parent-worktree');
   state.writes.push([role,parent]);
   if (state.failures > 0) {
     state.failures--;
@@ -415,6 +421,7 @@ test('retro opens once at task five, then the same chat receives the next five',
       await tick();
       const member=db.prepare("SELECT * FROM member_profiles WHERE role='retro'").get();
       assert.equal(member.orca_chat_session_id,'R');
+      assert.equal(member.orca_workspace_id, 'identity:wt2:local:retro');
       orca.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('R',JSON.stringify({
         provider:member.preferred_agent,location:{workspaceId:'repo::'+member.worktree_path},
       }),'native-R');
@@ -558,7 +565,7 @@ test('the lean team only adds the requested specialist after approval, then reus
 });
 
 test('late Orca discovery and a transient parent failure recover without launching twice', async t => {
-  const f = await fixture(t, 'core_team', { visibleAfterLaunch: true, failures: 1 });
+  const f = await fixture(t, 'core_team', { visibleAfterLaunch: true, hiddenLists: 2, failures: 1 });
   const epicId = await f.epic('A');
   await f.tick();
   const task = { assigneeRole: 'qa_review', title: 'Verify worktree grouping' };
@@ -566,6 +573,8 @@ test('late Orca discovery and a transient parent failure recover without launchi
   await f.tick();
   const created = f.readLayout();
   assert.equal(created.parents.qa_review, 'pm');
+  const binding = f.db.prepare("SELECT orca_workspace_id FROM member_profiles WHERE role='qa_review'").get();
+  assert.equal(binding.orca_workspace_id, 'identity:wt2:local:qa_review');
   assert.deepEqual(created.writes, [['qa_review', 'pm'], ['qa_review', 'pm']]);
   assert.ok(f.logs.some(line => line.includes('qa_review') && line.includes('skipped')));
   assert.ok(f.logs.some(line => line.includes('qa_review') && line.includes('parent unavailable')));
@@ -586,10 +595,30 @@ test('a persistent layout error is reported and bounded independently of deliver
   const attempts = f.readLayout().writes.length;
   assert.ok(attempts > 1 && attempts <= 4);
   assert.ok(f.logs.some(line => line.includes('architecture_review') && line.includes('exhausted')));
+  const member = f.db.prepare("SELECT orca_workspace_id FROM member_profiles WHERE role='architecture_review'").get();
+  assert.equal(member.orca_workspace_id, null);
   await f.tick();
   assert.equal(f.readLayout().writes.length, attempts);
   assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
   assert.equal(listQueuedDeliveries(f.db, 'architecture_review').length, 0);
+});
+
+test('a worker restart after provisioning recovers the binding and respects stale identities', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A');
+  await f.tick();
+  await f.create(epicId, { assigneeRole: 'qa_review', title: 'Review layout' });
+  assert.equal(await ensureOnDemandMember(f.projectId, 'qa_review', { env: f.env }), true);
+  await f.tick();
+  const binding = f.db.prepare("SELECT orca_workspace_id FROM member_profiles WHERE role='qa_review'");
+  assert.equal(binding.get().orca_workspace_id, 'identity:wt2:local:qa_review');
+  assert.deepEqual(f.readLayout().writes, [['qa_review', 'pm']]);
+  assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
+  await updateMemberProfile({ projectId: f.projectId, role: 'qa_review', env: f.env, orcaWorkspaceId: 'identity:stale' });
+  const result = await applyProjectWorktreeLayout(f.projectId, { roles: ['qa_review'], env: f.env });
+  assert.deepEqual(result.skipped.map(item => item.role), ['qa_review']);
+  assert.equal(binding.get().orca_workspace_id, 'identity:stale');
+  assert.deepEqual(f.readLayout().writes, [['qa_review', 'pm']]);
 });
 
 test('flat layout stays flat even when the new member appears only after launch', async t => {
@@ -603,6 +632,7 @@ test('flat layout stays flat even when the new member appears only after launch'
   assert.deepEqual(f.readLayout().writes, []);
   assert.ok(f.readLayout().lists >= 2);
   assert.equal(f.sent().filter(([target]) => target === 'launch').length, 1);
+  assert.equal(listQueuedDeliveries(f.db, 'ui_design').length, 0);
 });
 
 test('removed roles, unready dependencies and paused dispatch cannot create worktrees',async t=>{
