@@ -84,13 +84,24 @@ if (a[0] === 'skill') {
 } else if (a[0] === 'nodejs') {
   process.stdin.resume();
   process.stdin.on('end', () => process.stdout.write('__TEAM_HUB_EGO_JSON__'+JSON.stringify({sent:false,reason:'confirmed_chat_missing'})));
+} else if (a[0] === 'project' && a[1] === 'setups') {
+  process.stdout.write(JSON.stringify({ok:false,error:{code:'unknown_command'}}));
+  process.exitCode=1;
 } else if (a[0] === 'worktree' && a[1] === 'list') {
   state.lists++;
   save();
   const worktrees = fs.readdirSync(dir)
     .filter(id => id === 'pm' || !state.visibleAfterLaunch ||
       (state.launched && state.lists > (state.hiddenLists || 0)))
-    .map(row);
+    .map(role => {
+      const tree = row(role);
+      if (state.chats && role === 'lead') {
+        tree.id = 'repo::' + tree.path;
+        tree.repoId = 'repo';
+        tree.hostId = 'local';
+      }
+      return tree;
+    });
   process.stdout.write(JSON.stringify({ok:true,result:{worktrees}}));
 } else if (a[0] === 'worktree' && a[1] === 'set' && a.includes('--parent-worktree')) {
   const idFor = flag => a[a.indexOf(flag)+1].replace(/^identity:wt2:local:/, '');

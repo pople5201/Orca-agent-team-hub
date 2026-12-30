@@ -2,8 +2,10 @@
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
-import { getLatestMcpSourceMtimeMs } from '../core/catalog.js';
 import { closeAllDbs } from '../core/db.js';
+import { isMainThread } from 'node:worker_threads';
+import { runtimeStatus } from './recovery.js';
+import { PURPOSES } from '../core/notification-policy.js';
 import {
   TeamHubError,
   arbitrateTask,
@@ -31,10 +33,9 @@ import {
 
 const SERVER_INFO = {
   name: 'team-hub',
-  version: '1.5.0',
+  version: '1.5.2',
 };
 
-const BOOT_SOURCE_MTIME_MS = getLatestMcpSourceMtimeMs();
 const BOOT_STARTED_AT = new Date().toISOString();
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -76,7 +77,7 @@ export const TOOLS = [
   {
     name: 'team_status',
     description:
-      'Inspect live project status, role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
+      'Inspect live project status, mcp_runtime (update_state, active_source_sha256 and tools_sha256 for checking the current connection), role_guide, governance_warnings (check delegation and independent review before declaring completion), epics, tasks, queues (autonomous_dispatchable strictly excludes agy_seo), my_active_tasks (zero-amnesia recovery for restarted workers with full description, decisions, review_notes, and own lease_token), active vetoes/decisions, escalations, and auto-sweep expired UTC leases.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -203,6 +204,8 @@ export const TOOLS = [
       additionalProperties: false,
       required: ['worktree_path', 'epic_id', 'title', 'description', 'assignee_role', 'decision_scope'],
       properties: {
+        work_key: { type:'string', minLength:1, maxLength:128,
+          description:'Stable ID for one low-risk result in this Epic and handoff. Retry the same request with this key, use comments for progress.' },
         delivery_kind: { type: 'string', enum: ['code','artifact'], description: 'Research, content and market teams default to artifact. Use code for software.' },
         decision_scope: { type:'string', enum:Object.keys(SCOPES),
           description:'Only low-impact reversible work is routine. Declare consequential decisions for owner approval. ' + JSON.stringify(SCOPES) },
@@ -403,12 +406,14 @@ export const TOOLS = [
   {
     name: 'notify_role',
     description:
-      'Actively wake or notify a downstream/upstream team role (e.g. lead waking pm after epic_manage, pm waking frontend/backend after task_create, worker pinging pm on handoff). The Orca Team-Hub worker delivers the prompt directly into the target role chat within ~2s (strictly respects manual_only/agy_seo redline).',
+      'Record progress on the original task. Ready work, review and final acceptance are delivered automatically. Use purpose for exceptions. Preserve the original recipient, genuine requests, approvals and manual-only roles.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['worktree_path', 'target_role', 'message'],
       properties: {
+        purpose: {type:'string', enum:PURPOSES, description:'progress and resolved are ledger updates. Use decision or blocker for real issues, final for the current acceptance, result for a distinct new deliverable, review for independent checks.'},
+        reason_key: {type:'string', minLength:1, maxLength:128, description:'Stable issue ID for a decision or blocker. Send resolved with the same ID to close the issue.'},
         reply_to_event_id: { type: 'integer', minimum: 1, description: 'PM reply to an exact Lead handoff, including unscoped messages.' },
         retro_batch_id: { type: 'string', description: 'Required for a retrospective report to PM.' },
         findings: { type:'array', uniqueItems:true, items:{ type:'string', enum:Object.keys(FINDINGS) },
@@ -535,7 +540,7 @@ async function dispatchTool(name, args, env = process.env) {
       return createTask({
         deliveryKind: args.delivery_kind,
         originEventId: args.origin_event_id,
-        decisionScope:args.decision_scope,
+        decisionScope:args.decision_scope, workKey:args.work_key,
         ...common,
         epicId: args.epic_id,
         title: args.title,
@@ -625,6 +630,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'notify_role':
       return notifyRole({
+        purpose:args.purpose, reasonKey:args.reason_key,
         replyToEventId: args.reply_to_event_id,
         findings:args.findings,
         retroBatchId: args.retro_batch_id,
@@ -653,7 +659,7 @@ function makeRpcError(id, code, message, data) {
   return { jsonrpc: '2.0', id: id ?? null, error: err };
 }
 
-export async function handleJsonRpcMessage(msg, env = process.env) {
+export async function handleJsonRpcMessage(msg, env = process.env, runtime = null, activation = null) {
   if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
     return makeRpcError(msg?.id ?? null, -32600, 'Invalid JSON-RPC 2.0 Request');
   }
@@ -662,12 +668,7 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
   const { id, method, params = {} } = msg;
 
   // Notifications must NOT produce a response
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
-    return null;
-  }
-  if (isNotification && method.startsWith('notifications/')) {
-    return null;
-  }
+  if (isNotification) return null;
 
   try {
     if (method === 'initialize') {
@@ -713,8 +714,6 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
       }
       try {
         const result = await dispatchTool(toolName, params?.arguments, env);
-        const currentMtimeMs = getLatestMcpSourceMtimeMs();
-        const isStaleOnDisk = BOOT_SOURCE_MTIME_MS > 0 && currentMtimeMs > BOOT_SOURCE_MTIME_MS + 1000;
         const output =
           result && typeof result === 'object' && !Array.isArray(result)
             ? {
@@ -723,15 +722,8 @@ export async function handleJsonRpcMessage(msg, env = process.env) {
                   version: SERVER_INFO.version,
                   governance_checks: true,
                   pid: process.pid,
-                  tool_count: toolsFor(env).length,
                   started_at: BOOT_STARTED_AT,
-                  stale_on_disk: isStaleOnDisk,
-                  ...(isStaleOnDisk
-                    ? {
-                        upgrade_notice:
-                          'Team-Hub MCP source was updated on disk since this process started. Reload MCP or open a fresh chat to activate newly added tools/fields.',
-                      }
-                    : {}),
+                  ...runtimeStatus(runtime, activation, toolsFor(env)),
                 },
               }
             : result;
@@ -808,21 +800,11 @@ export function startStdioServer() {
     }
   };
 
-  rl.on('close', () => {
-    chain.finally(() => {
-      shutdown();
-      process.exit(0);
-    });
-  });
+  rl.on('close', () => { chain.finally(shutdown); });
 
-  process.on('SIGINT', () => {
-    shutdown();
-    process.exit(0);
-  });
-  process.on('SIGTERM', () => {
-    shutdown();
-    process.exit(0);
-  });
+  const stop = () => { process.stdin.pause(); rl.close(); };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 
   console.error(`[team-hub-mcp] Ready (${SERVER_INFO.name} v${SERVER_INFO.version}, ${TOOLS.length} tools)`);
 }
@@ -830,6 +812,6 @@ export function startStdioServer() {
 // Run when executed directly as CLI / MCP entrypoint
 const isMain =
   process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (isMainThread && isMain) {
   startStdioServer();
 }

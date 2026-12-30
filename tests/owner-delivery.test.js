@@ -49,7 +49,7 @@ async function fixture(t, mode, dual = false, preset = true, backup = false, unb
   const tree = name => project.members.find(m => m.role === name).worktree_path;
   const projectId = project.project_id;
   const worktree = tree(role), worktreeId = (dual ? 'repo::' : 'local::') + worktree;
-  const key = 'wt2:local:fixture', workspaceId = dual ? 'identity:' + key : worktreeId;
+  const key = 'wt2:local:fixture', workspaceId = dual === true ? 'identity:' + key : worktreeId;
   const workspace = { id: workspaceId, path: worktree, hostId: 'local', projectId: 'repo' };
   const row = { id: worktreeId, path: worktree, parentWorktreeId: null, identity: { key }, hostId: 'local', repoId: 'repo' };
   const write = (name, data) => fs.writeFileSync(path.join(root, name), JSON.stringify(data));
@@ -119,7 +119,11 @@ if (args[0] === 'project' && args[1] === 'list') {
 } else if (args[0] === 'project' && args[1] === 'setups') {
   if (args[args.indexOf('--host') + 1] !== 'local' || args[args.indexOf('--environment') + 1] !== 'local') process.exit(2);
   mark('T');
-  output(read('setups'));
+  if (fs.existsSync(__dirname + '/failed')) process.exit(1);
+  if (!fs.existsSync(__dirname + '/setups')) {
+    process.stdout.write(JSON.stringify({ok:false,error:{code:'unknown_command'}}));
+    process.exitCode=1;
+  } else output(read('setups'));
 } else if (args[0] === 'worktree' && args[1] === 'list') {
   const selector = args[args.indexOf('--repo') + 1];
   const physical = selector === 'path:' + __dirname + '/repo';
@@ -184,8 +188,8 @@ if (args[0] === 'project' && args[1] === 'list') {
   };
   const tick = () => maybeAutoWakeOnNewEvents(orca, { autoWakeOnHandoff: true });
   await tick();
-  const send = async (message, targetRole = merged ? 'lead' : role) => {
-    const result = await notifyRole({ worktreePath: tree(sender), targetRole, epicId, message });
+  const send = async (message, targetRole = merged ? 'lead' : role, options = {}) => {
+    const result = await notifyRole({ worktreePath: tree(sender), targetRole, epicId, message, ...options });
     assert.equal(result.notification.target_role, role);
     if (merged && targetRole === 'lead') assert.equal(result.notification.rerouted_from, 'lead');
   };
@@ -255,7 +259,7 @@ for (const mode of ['lead', 'merged']) {
         truncated: false, offlineHosts: ['remote'],
       }) });
       const repeat = await f.poll({ fields });
-      assert.deepEqual([dispatch, repeat], ['LWHWHLS55R', '']);
+      assert.deepEqual([dispatch, repeat], ['LWTHWTHLS55R', '']);
       f.verify(0, 5, 1);
       assert.equal(f.binding(), null);
     });
@@ -285,7 +289,7 @@ for (const mode of ['lead', 'merged']) {
       });
       f.trees([f.row]);
       f.workspace.kind = 'git';
-      assert.equal(await f.poll(options), 'LWHWHLS55R');
+      assert.equal(await f.poll(options), 'LWTHWTHLS55R');
       f.verify(0, 5, 1);
       assert.equal(await f.poll(options), '');
       f.verify(0, 5, 1);
@@ -322,7 +326,7 @@ for (const mode of ['lead', 'merged']) {
     await f.hold({ fields: done });
     assert.equal(f.binding(), 'identity:wt2:local:other');
     await f.bind('original', w.id);
-    assert.equal(await f.poll(), 'LWHWHLS55R');
+    assert.equal(await f.poll(), 'LWTHWTHLS55R');
     assert.equal(await f.poll(), '');
     f.verify(0, 5, 1);
   });
@@ -353,14 +357,14 @@ for (const mode of ['lead', 'merged']) {
       return [host];
     } });
     f.trees([row]);
-    assert.equal(await f.poll({ fields: old, host: () => [host] }), 'LWHWHLS55R');
+    assert.equal(await f.poll({ fields: old, host: () => [host] }), 'LWTHWTHLS55R');
     f.verify(0, 5, 1);
     f.replay();
     assert.equal(await f.poll(), '');
     for (let i = 1; i <= 5; i++) await f.send('result-' + i);
-    assert.equal(await f.poll({ fields: { ...monitoring, updatedAt: Date.now() - 9000 } }), 'LWHWHLS55R');
+    assert.equal(await f.poll({ fields: { ...monitoring, updatedAt: Date.now() - 9000 } }), 'LWTHWTHLS55R');
     for (let i = 1; i <= 5; i++) await f.send('result-' + i);
-    assert.equal(await f.poll({ fields: done }), 'LWHWHLS55R');
+    assert.equal(await f.poll({ fields: done }), 'LWTHWTHLS55R');
     f.verify(0, 15, 3);
   });
 
@@ -370,7 +374,7 @@ for (const mode of ['lead', 'merged']) {
     f.replay();
     f.verify(5);
     await f.reopen();
-    assert.equal(await f.poll(), 'LHHLS55R');
+    assert.equal(await f.poll(), 'LWTHWTHLS55R');
     f.verify(0, 5, 1);
     assert.equal(await f.poll(), '');
     f.replay();
@@ -378,7 +382,7 @@ for (const mode of ['lead', 'merged']) {
     assert.equal(await f.poll(), '');
     f.verify(0, 5, 1);
     await f.send('result-1');
-    assert.equal(await f.poll(), 'LHHLS11R');
+    assert.equal(await f.poll(), 'LWTHWTHLS11R');
     f.verify(0, 6, 2);
     if (mode === 'lead') {
       f.replay({ targetSessionId: 'other' });
@@ -414,7 +418,7 @@ for (const mode of ['lead', 'merged']) {
     f.change({ stagedTargetSelection: { agent: 'next' } });
     await f.hold();
     f.change();
-    assert.equal(await f.poll(), 'LHHLS55R');
+    assert.equal(await f.poll(), 'LWTHWTHLS55R');
     f.verify(0, 5, 1);
   });
 
@@ -445,14 +449,14 @@ for (const mode of ['lead', 'merged']) {
         f.inventory([f.detail({ state })]);
         return [host];
       } }, state);
-      assert.equal(calls, 'LHHL');
+      assert.equal(calls, 'LWTHWTHL');
     }
     for (const final of [null, [], [f.detail({ ...monitoring, updatedAt: 1 })],
       [f.detail({ ...monitoring, turnId: 'next' })], [f.detail({ ...monitoring, orcaSessionId: 'other' })]]) {
       assert.equal(await f.hold({ host(n) {
         if (n === 2) f.inventory(final);
         return [{ ...host, state: 'working' }];
-      } }), 'LHHL');
+      } }), 'LWTHWTHL');
     }
     for (const flip of [{ state: 'working' }, { state: 'waiting' }, { state: 'blocked' },
       { stateStartedAt: host.stateStartedAt + 1 }, { sessionId: 'other' }]) {
@@ -467,7 +471,7 @@ for (const mode of ['lead', 'merged']) {
       f.change();
       await f.bind('original');
     }
-    assert.equal(await f.poll({ fields: done }), 'LHHLS55R');
+    assert.equal(await f.poll({ fields: done }), 'LWTHWTHLS55R');
     assert.equal(await f.poll(), '');
     f.verify(0, 5, 1);
   });
@@ -480,7 +484,7 @@ test('mixed PM mailbox releases only reports addressed to the acting owner', asy
     { sessionId: 'other', state: 'working' },
   ] });
   await f.send('ordinary-only', 'pm');
-  assert.equal(await f.poll(), 'LHHLS55R');
+  assert.equal(await f.poll(), 'LWTHWTHLS55R');
   f.verify(1, 5, 1);
   assert.equal(await f.poll(), 'H');
   assert.equal(await f.poll({ fields: done }), 'HLS00PR');
@@ -508,15 +512,15 @@ test('ordinary PM with two workspace identifiers still waits for idle', async t 
 
 test('rejection retries, unknown receipt is never retried or mistaken for delivery', async t => {
   const f = await fixture(t, 'lead');
-  assert.equal(await f.poll({ receipt: 'reject' }), 'LHHLS55');
+  assert.equal(await f.poll({ receipt: 'reject' }), 'LWTHWTHLS55');
   f.verify(5);
-  assert.equal(await f.poll({ receipt: 'unknown' }), 'LHHLS55');
+  assert.equal(await f.poll({ receipt: 'unknown' }), 'LWTHWTHLS55');
   f.replay();
   assert.ok(f.queued().every(r => r.last_error === 'receipt_unknown' && r.attempts === 2));
   assert.equal(await f.poll(), '');
   f.verify(5);
   await f.send('result-1');
-  assert.equal(await f.poll(), 'LHHLS11R');
+  assert.equal(await f.poll(), 'LWTHWTHLS11R');
   f.verify(5, 1, 1);
 });
 
@@ -562,12 +566,12 @@ for (const problem of ['empty busy','empty absent','bound truncated','host error
         return [problem==='idle'?idle:busy];
       }});
     observation(t,f,problem,calls,start);
-    if(problem==='idle') assert.equal(calls,'LWH'+'WHL'+'S55R');
+    if(problem==='idle') assert.equal(calls,'LWTH'+'WTHL'+'S55R');
     else {
       assert.ok(!/[XS]/.test(calls));
       f.verify(5);
       assert.ok(f.queued().every(r=>!r.attempts && !r.last_error));
-      assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+      assert.equal(await f.poll({fields:done}),'LWTH'+'WTHL'+'S55R');
     }
     f.verify(0,5,1);
     assert.equal(await f.poll({fields:done}),'');
@@ -800,7 +804,7 @@ for(const mode of ['lead','merged']) test('unbound owner guidance '+mode,async t
   assert.doesNotMatch(await f.poll({fields:{state:'waiting'}}),/[SX]/);
   assert.equal(f.prompts.length,1);
   f.verify(5);
-  assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+  assert.equal(await f.poll({fields:done}),'LWTH'+'WTHL'+'S55R');
   f.verify(0,5,1);
   assert.equal(await f.poll({fields:done}),'');
   assert.equal(f.binding(),null);
@@ -922,7 +926,7 @@ test('a concurrent bind cannot trigger a stale prompt',async t=>{
   assert.doesNotMatch(calls,/[SX]/);
   assert.equal(f.prompts.length,0);
   assert.ok(f.queued().every(r=>!r.last_error && !r.attempts));
-  assert.equal(await f.poll({fields:done}),'LWH'+'WHL'+'S55R');
+  assert.equal(await f.poll({fields:done}),'LWTH'+'WTHL'+'S55R');
   f.verify(0,5,1);
 });
 
@@ -939,3 +943,178 @@ test('an explicit original address takes priority over an empty profile',async t
   assert.equal(f.binding(),null);
   assert.equal(f.chatBinding(),null);
 });
+
+function modernOwner(f, alias, selector) {
+  f.aliasOnly();
+  const entry = alias ? f.alias : f.repo;
+  if (!alias) fs.rmSync(path.join(path.dirname(f.repo), 'missing'));
+  const setup = { ...f.setup, id: 'repo', path: entry };
+  const main = { ...f.main, id: 'repo::'+entry, path: entry, projectHostSetupId: setup.id };
+  const member = { ...f.row, projectHostSetupId: setup.id };
+  f.workspace.kind = 'worktree';
+  f.workspace.projectId = selector;
+  f.write('setups', { setups: [setup] });
+  f.trees([main, member]);
+  const projects = () => ({ projects: [{ ...f.projectRow, id: selector, path: entry }] });
+  return { projects, setup, main, member };
+}
+
+// Host IDs and native IDs vary independently. A saved single ID must not
+// bypass either read, even when its prefix matches the host selector.
+for (const mode of ['lead','merged']) for (const format of ['bound','empty','identity']) {
+  for (const alias of [true,false]) for (const selector of ['repo','project']) {
+    const label = ['owner registration',mode,format,alias?'link':'direct',selector].join(' ');
+    test(label, async t => {
+      const f = await fixture(t, mode, format==='identity' ? true : 'single', format!=='empty');
+      const before = f.binding();
+      const fields = selector==='project' ? done : monitoring;
+      const options = modernOwner(f, alias, selector);
+      const start = performance.now();
+      const calls = await f.poll({ fields, projects: options.projects });
+      observation(t,f,label,calls,start);
+      const pathRead = alias ? 'WTPA' : 'WTP';
+      assert.equal(calls, 'L'+pathRead+'H'+pathRead+'HLS55R');
+      f.verify(0,5,1);
+      assert.equal(f.workspaceCalls(),2);
+      f.replay();
+      await f.reopen();
+      assert.equal(await f.poll({ fields, projects: options.projects }), '');
+      f.verify(0,5,1);
+      assert.equal(f.binding(),before);
+    });
+  }
+  for (const fault of ['retarget','truncated']) {
+    const label = ['owner registration',mode,format,fault].join(' ');
+    test(label, async t => {
+      const f = await fixture(t, mode, format==='identity' ? true : 'single', format!=='empty');
+      const before = f.binding();
+      const { projects, setup } = modernOwner(f,true,'repo');
+      execFileSync('git',['init','-qb','main',path.join(path.dirname(f.repo),'other')]);
+      const start = performance.now();
+      const calls = await f.poll({ projects, host(n) {
+        if (n===1) {
+          if (fault==='retarget') f.link('other');
+          else f.write('setups',{setups:[setup],truncated:true});
+        }
+        return [{sessionId:'native',state:'working',stateStartedAt:Date.now()}];
+      }});
+      observation(t,f,label,calls,start);
+      assert.doesNotMatch(calls,/[SXR]/);
+      f.verify(5);
+      assert.ok(f.queued().every(r=>!r.attempts && !r.last_error));
+      assert.equal(calls.split('T').length-1,2);
+      await f.hold({projects});
+      modernOwner(f,true,'repo');
+      const retry = performance.now();
+      const sent = await f.poll({projects});
+      observation(t,f,label+' recovery',sent,retry);
+      assert.equal(sent,'LWTPAH'+'WTPAHL'+'S55R');
+      f.verify(0,5,1);
+      f.replay();
+      assert.equal(await f.poll({projects}),'');
+      assert.equal(f.binding(),before);
+      f.verify(0,5,1);
+    });
+  }
+}
+
+for (const mode of ['lead','merged']) {
+  test('prebound native ID rejects partial registration, duplicate rows and late changes: '+mode, async t=>{
+    const f=await fixture(t,mode,'single');
+    const before=f.binding();
+    for (const alias of [false,true]) {
+      for (const issue of ['remote','wrong repo','missing setup','duplicate','partial','last turn','late link']) {
+        if (!alias && issue==='late link') continue;
+        const {setup,main,member,projects}=modernOwner(f,alias,'repo');
+        const calls=await f.hold({fields:done,projects,host(n){
+          if(n===1) {
+            if(issue==='duplicate') f.write('setups',{setups:[setup,setup]});
+            if(issue==='missing setup') f.write('setups',{setups:[]});
+            if(issue==='remote') f.trees([main,{...member,hostId:'elsewhere'}]);
+            if(issue==='wrong repo') f.trees([main,{...member,repoId:'other'}]);
+            if(issue==='partial') f.trees([{id:member.id,path:member.path,hostId:'local',repoId:'repo'}]);
+          }
+          if(n===2 && issue==='late link') f.link('missing');
+          return [{sessionId:'native',state:n===2 && issue==='last turn'?'working':'done'}];
+        }},issue);
+        assert.equal(calls.split('T').length-1,2,issue);
+        assert.equal(f.binding(),before);
+      }
+    }
+    const {projects}=modernOwner(f,true,'project');
+    const start=performance.now();
+    const held=await f.hold({projects,async host(n){
+      if(n===2) await new Promise(resolve=>setTimeout(resolve,2600));
+      return [{sessionId:'native',state:'working',stateStartedAt:Date.now()}];
+    }});
+    observation(t,f,'single slow '+mode,held,start);
+    assert.ok(performance.now()-start>=2500);
+    const retry=performance.now(),sent=await f.poll({projects});
+    observation(t,f,'single retry '+mode,sent,retry);
+    assert.equal(sent,'LWTPAH'+'WTPAHL'+'S55R');
+    f.replay();
+    assert.equal(await f.poll({projects}),'');
+    f.verify(0,5,1);
+    assert.equal(f.binding(),before);
+  });
+
+  test('legacy inventory requires positive evidence at each read: '+mode,async t=>{
+    const f=await fixture(t,mode,'single');
+    const setupFile=path.join(path.dirname(f.repo),'setups');
+    // Missing fields from a modern CLI, malformed replies and transport
+    // errors must not be interpreted as evidence of a legacy host.
+    for(const value of [{setups:[{...f.setup,path:f.repo}]},{setups:[],truncated:true},null]) {
+      f.write('setups',value);
+      f.write('projects',{projects:[f.durable]});
+      await f.hold({fields:done});
+    }
+    fs.rmSync(setupFile);
+    f.write('failed',true);
+    await f.hold({fields:done});
+    fs.rmSync(path.join(path.dirname(f.repo),'failed'));
+    await f.hold({fields:done,projects:()=>({projects:[f.projectRow]})});
+    await f.hold({fields:done,host(n){
+      if(n===1) f.write('setups',{setups:[],truncated:true});
+      return [{sessionId:'native',state:'done'}];
+    }});
+    fs.rmSync(setupFile);
+    assert.equal(await f.poll({fields:done}),'LWTH'+'WTHL'+'S55R');
+    f.verify(0,5,1);
+    assert.equal(await f.poll({fields:done}),'');
+  });
+}
+
+for (const mode of ['lead','merged']) {
+  test('owner receipt isolation and round deduplication share one drain: '+mode,async t=>{
+    const f=await fixture(t,mode,'single');
+    const {projects}=modernOwner(f,true,'project');
+    const polls={projects};
+    const twice='LWTPAH'+'WTPAHL';
+    assert.equal(await f.poll({...polls,receipt:'unknown'}),twice+'S55');
+    f.replay();
+    await f.reopen();
+    assert.equal(await f.poll(polls),'');
+    const blocked={purpose:'blocker',reasonKey:'missing-input'};
+    await f.send('need input','lead',blocked);
+    await f.send('same issue','lead',blocked);
+    await f.send('result-1','lead',{purpose:'result'});
+    await f.send('routine update','lead',{purpose:'progress'});
+    if(mode==='merged') await f.send('ordinary-only','pm');
+    const ordinary=Number(mode==='merged');
+    f.verify(7+ordinary);
+    assert.equal(await f.poll(polls),twice+'S11R');
+    f.verify(5+ordinary,2,1);
+    await f.send('same issue','lead',blocked);
+    f.replay();
+    assert.equal(await f.poll(polls),ordinary?'H':'');
+    f.verify(5+ordinary,2,1);
+    await f.send('input available','lead',{...blocked,purpose:'resolved'});
+    await f.send('new incident','lead',blocked);
+    assert.equal(await f.poll(polls),twice+'S00R');
+    f.verify(5+ordinary,3,2);
+    if(ordinary) assert.equal(await f.poll({fields:done}),'HLS00PR');
+    assert.ok(f.queued().every(r=>r.last_error==='receipt_unknown' && r.attempts===1));
+    f.verify(5,3+ordinary,2+ordinary);
+    assert.equal(await f.poll(polls),'');
+  });
+}

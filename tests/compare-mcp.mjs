@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ensurePlugAndPlayBootstrap } from '../src/core/catalog.js';
 import { closeAllDbs } from '../src/core/db.js';
 import { provisionGitTeamProject } from '../src/core/provision.js';
@@ -18,7 +18,9 @@ const env = { PATH: process.env.PATH, TMPDIR: root, TEAM_HUB_HOME: path.join(roo
 if (process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = '1';
 const source = fileURLToPath(new URL('..', import.meta.url));
 const previous = path.join(root, 'previous');
-const pointTo = pluginRoot => ensurePlugAndPlayBootstrap({ pluginRoot, env }).mcp_entry_path;
+// An old release must install its own static launcher for the legacy control.
+let legacy;
+const pointTo = pluginRoot => (pluginRoot === previous ? legacy : ensurePlugAndPlayBootstrap)({ pluginRoot, env }).mcp_entry_path;
 
 async function probe(entry, worktree, expected, switchTo = null) {
   const child = spawn(process.execPath, ['--no-warnings', entry], {
@@ -51,6 +53,7 @@ try {
   const archive = execFileSync('git', ['archive', base, 'src', 'skills', 'package.json', 'orca-plugin.json'],
     { cwd: source, maxBuffer: 16 * 1024 * 1024 });
   execFileSync('tar', ['-xf', '-', '-C', previous], { input: archive });
+  legacy = (await import(pathToFileURL(path.join(previous, 'src/core/catalog.js')))).ensurePlugAndPlayBootstrap;
   const repo = path.join(root, 'app');
   execFileSync('git', ['init', '-qb', 'main', repo]);
   execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',

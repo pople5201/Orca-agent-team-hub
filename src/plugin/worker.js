@@ -54,6 +54,7 @@ import {
   createHumanDecision,
   detectHumanDecisionNeededInMessage,
   enqueuePendingDelivery,
+  enqueuePanelNotice,
   getProjectBoardById,
   humanAddTaskComment,
   humanArbitrateTask,
@@ -911,7 +912,7 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
   const saved = member.orca_workspace_id;
   if (!orca.host.has('workspace.list')) {
     // Legacy headless delivery still requires an independently verified open tab.
-    return saved || orca.host.has('agents.list') ? null : { workspaceId: null, worktreeId: null };
+    return saved || orca.host.has('agents.list') || orca.host.has('project.list') ? null : { workspaceId: null, worktreeId: null };
   }
   try {
     const registered = registeredOwnerTree(projectId, member);
@@ -930,15 +931,8 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
     const workspaceId = workspace.id;
     const identity = workspaceId.startsWith('identity:');
     if (identity && !workspaceId.startsWith('identity:wt2:local:')) return null;
-    // Keep the pre-bound legacy single-ID path. Empty profiles always need
-    // the repository inventory, even when the identifiers look identical.
-    if (!identity && saved) {
-      const prefix = workspaceId.split('::')[0];
-      if (workspaceId.includes('::') && prefix !== 'local' && workspace.projectId && prefix !== workspace.projectId) return null;
-      return { workspaceId, worktreeId: workspaceId,
-        evidence: JSON.stringify([workspace.projectId, workspace.hostId, workspace.kind]) };
-    }
-
+    // Both namespaces must prove the same registration, even for a saved
+    // native ID whose repository prefix differs from the project selector.
     const listProjects = orca.host.has('project.list') ? () => orca.host.call('project.list', {}) : null;
     const { worktrees: inventory, source } = await inspectOrcaProjectWorktrees({
       repoPath: root, listProjects, expectedProjectId: workspace.projectId ?? null,
@@ -952,6 +946,11 @@ async function ownerWorkspace(orca, projectId, member, initialWorkspaces) {
         tree.isArchived || tree.isMainWorktree ||
         [tree.hostId, tree.identity?.hostId, tree.identity?.executionHostId].some(id => id && id !== 'local') ||
         (!source && tree.repoId && workspace.projectId && tree.repoId !== workspace.projectId)) return null;
+    if (!source) {
+      const [prefix, ...parts] = tree.id.split('::');
+      if (!prefix || !parts.length || canonPath(parts.join('::')) !== dir ||
+          (prefix !== 'local' && prefix !== tree.repoId)) return null;
+    }
     return { workspaceId, worktreeId: tree.id, source,
       evidence: JSON.stringify([workspace.projectId, workspace.hostId, workspace.kind, tree.repoId,
         tree.identity?.key, tree.path, source]) };
@@ -1043,6 +1042,19 @@ function readReadOnlyCurrentK(rec, fallbackAgent = '') {
   return usage.available ? usage.current_k : null;
 }
 
+// Host lookups may allow a change of round or a new receipt. Rebuild the
+// outgoing message from the original address and IDs only. New results
+// which arrived during the lookup belong to the next drain.
+function currentBundle(db,role,bundle,reportsOnly = false) {
+  const ids = new Set(bundle.ids);
+  return runImmediateTransaction(db,tx=>{
+    const {kept_rows} = pruneObsoleteQueuedDeliveries(tx,role);
+    return coalesceQueuedDeliveriesForRole(kept_rows.filter(r=>ids.has(r.id) &&
+      r.target_session_id === bundle.target_session_id && r.last_error !== 'receipt_unknown' &&
+      (!reportsOnly || isOwnerReport(tx,r))));
+  });
+}
+
 /**
  * Single-primary-session delivery engine for ONE role's coalesced `pending_deliveries` bundle.
  *
@@ -1126,6 +1138,8 @@ export async function deliverCoalescedBundleForRole(
               (!route && current.chat_channel !== 'web_ego')) {
             return { woken: false, via: 'queued_after_rebind', role };
           }
+          bundle = currentBundle(db,role,bundle);
+          if (!bundle) return {woken:false,via:'superseded',role};
           const message = buildWebChatPushMessage({
             projectName: projectName || projectId,
             role,
@@ -1345,7 +1359,7 @@ export async function deliverCoalescedBundleForRole(
     if (!route && drift.drifted) {
       await notifyHumanOnce(orca, `gov-drift:${projectId}:${role}:${boundSessionId}`, {
         title: `Team-Hub · ${projectName || projectId}（配置/MCP 已更新）`,
-        body: `【${label}】主会话 #${shortSid(boundSessionId)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
+        body: `【${label}】主会话 #${shortSid(boundSessionId)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请在原聊天核实 team_status 的运行版本，恢复方法见面板。' : '可在原对话中切换，无需重新绑定。'}`,
         cooldownMs: 5 * 60_000,
       });
     }
@@ -1360,6 +1374,10 @@ export async function deliverCoalescedBundleForRole(
       }
       const current = await inspectWorkspaceLiveSessions(orca, currentTree.workspaceId, boundSessionId);
       const fresh = await loadChats({ forDelivery: true });
+      // Rebuild only the selected IDs after the last asynchronous read. This
+      // also removes expired finals before checking identity and freshness.
+      bundle = currentBundle(db,role,bundle,first.monitoring);
+      if (!bundle) return {woken:false,via:'superseded',role};
       const last = fresh && observe(fresh, current, readOrcaChat(boundSessionId)?.record, currentTree);
       const profile = db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
       const selected = last && route ? pick(fresh) : null;
@@ -1373,6 +1391,9 @@ export async function deliverCoalescedBundleForRole(
           (route && (selected?.id !== boundSessionId || selected.hold))) {
         return { woken: false, via: 'queued_for_inventory', role, label, queued_count: bundle.count };
       }
+    } else {
+      bundle = currentBundle(db,role,bundle);
+      if (!bundle) return {woken:false,via:'superseded',role};
     }
     const fallback = Boolean(route && requested !== boundSessionId);
     const note = fallback ? '原发起对话不可用，交给同项目上次使用的总负责人。\n' + bundle.body : bundle.body;
@@ -1755,10 +1776,7 @@ async function wakeRoleInOrca(
     role,
     subject,
     note,
-    triggerEventId = null,
-    dedupKey = null,
-    urgent = false,
-    rotateRequested = false,
+    taskId, epicId, purpose, reasonKey,
     focus = false,
   }
 ) {
@@ -1767,18 +1785,9 @@ async function wakeRoleInOrca(
     return { woken: false, via: 'project_not_found', role };
   }
   const nowIso = utcNow();
-  runImmediateTransaction(entry.db, (tx) => {
-    enqueuePendingDelivery(tx, {
-      targetRole: role,
-      triggerEventId,
-      dedupKey,
-      subject: subject || `Team-Hub · ${role}`,
-      body: note,
-      urgent,
-      rotateRequested,
-      nowIso,
-    });
-  });
+  const queued = runImmediateTransaction(entry.db, tx =>
+    enqueuePanelNotice(tx,{role,note,subject,taskId,epicId,purpose,reasonKey,nowIso}));
+  if (queued.recorded) return {woken:false, via:queued.id ? 'coalesced' : 'recorded', role};
 
   const drain = await drainPendingDeliveries(orca, {
     projectId,
@@ -1830,6 +1839,9 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
           if (ev.event_type === 'ROLE_WAKE_DISPATCHED') continue;
           boardChanged = true;
           const payload = parseJsonSafe(ev.payload_json, {});
+          if (ev.event_type === 'EPIC_READY_FOR_LEAD' && !entry.db.prepare(
+            "SELECT 1 FROM epics WHERE id=? AND status='READY_FOR_LEAD' AND ?=(SELECT MAX(id) FROM events WHERE epic_id=? AND event_type='EPIC_READY_FOR_LEAD')"
+          ).get(ev.epic_id,ev.id,ev.epic_id)) continue;
 
           // Desktop alerts for high-priority escalations & Epic ready
           if (
@@ -1850,9 +1862,10 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
               .catch(() => {});
           }
 
-          // Explicit `notify_role` MCP call ALWAYS enqueues (even when automatic handoff wake is paused!)
+          // Current senders decide and persist delivery atomically. Only old
+          // events without an outbox decision need reconstruction.
           if (ev.event_type === 'ROLE_NOTIFY_REQUESTED' && payload.target_role) {
-            if (payload.queued) continue;
+            if (payload.queued || payload.recorded) continue;
             const effectiveTargetRole =
               mergedPm && payload.target_role === 'lead' ? 'pm' : payload.target_role;
             if (effectiveTargetRole === ev.actor_role && payload.target_role === 'lead' && mergedPm) {
@@ -1870,7 +1883,8 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
             continue;
           }
 
-          if (!settings.autoWakeOnHandoff) continue;
+          // Pausing automatic delegation does not suspend an outstanding human gate.
+          if (!settings.autoWakeOnHandoff && ev.event_type !== 'HUMAN_DECISION_REQUESTED') continue;
 
           if (ev.event_type === 'EPIC_CREATED') {
             // In 2-tier merged mode, `pm` created the Epic itself — never self-ping `pm` redundantly.
@@ -1938,8 +1952,12 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
             }
           } else if (ev.event_type === 'TASK_MERGED') {
             const snap = await getProjectBoardById(p.project_id, { includeEvents: false, sweep: false });
+            // Only a real dependent can have become ready at this merge.
+            const unlocked = new Set(entry.db.prepare(
+              'SELECT task_id FROM task_dependencies WHERE depends_on_task_id=?'
+            ).all(ev.task_id).map(row => row.task_id));
             for (const ready of snap.queues.autonomous_dispatchable) {
-              if (ready.assignee_role !== 'agy_seo') {
+              if (unlocked.has(ready.id) && ready.assignee_role !== 'agy_seo') {
                 enqueueItems.push({
                   role: ready.assignee_role,
                   dedupKey: `task:${ready.id}:ready`,
@@ -1950,6 +1968,8 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
               }
             }
           } else if (ev.event_type === 'HUMAN_DECISION_REQUESTED') {
+            if (!entry.db.prepare("SELECT 1 FROM human_decisions WHERE id=? AND status='PENDING'")
+              .get(payload.human_decision_id)) continue;
             const roleLbl = payload.role === 'pm' ? '总控' : '总负责人';
             const qPreview = String(payload.question || '需要你拍板确认').slice(0, 140);
             await notifyHumanOnce(orca, `hdec:${p.project_id}:${payload.human_decision_id || ev.id}`, {
@@ -1970,7 +1990,8 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
             ev.event_type === 'EPIC_READY_FOR_LEAD'
           ) {
             // In 2-tier merged mode (`topGovRole === 'pm'`), skip self-waking `pm` for actions `pm` itself just triggered
-            const skipSelfWake = mergedPm && ev.actor_role === 'pm' && ev.event_type !== 'TASK_AUTO_ESCALATED';
+            const skipSelfWake = mergedPm && ev.actor_role === 'pm' &&
+              !['TASK_AUTO_ESCALATED','EPIC_READY_FOR_LEAD'].includes(ev.event_type);
             if (!skipSelfWake) {
               enqueueItems.push({
                 role: topGovRole,
@@ -1984,10 +2005,11 @@ export async function maybeAutoWakeOnNewEvents(orca, settings) {
                     : `死锁单待裁决：${ev.task_id}`,
                 note:
                   ev.event_type === 'EPIC_READY_FOR_LEAD'
-                    ? `Epic ${ev.epic_id} 工单已合并。请核对分工提醒、派工与独验证据，按原件复验后终审汇报。`
+                    ? `Epic ${ev.epic_id} 工单已合并。请核对原件与独验证据，亲自终验。内容未变时复用已有验证，仅复核变化与风险。`
                     : `工单 ${ev.task_id} 触发升级（NEEDS_LEAD），请查看上下文并通过 task_arbitrate(action="resolve") 裁决${mergedPm ? '（如需用户拍板可调用 decision_record(action="ask_human")）' : ''}。`,
                 triggerEventId: ev.id,
-                urgent: true,
+                // The desktop alert above already covers this exact event.
+                urgent: false,
               });
             }
           }
@@ -2109,7 +2131,7 @@ let previousRuntimeSummary = '';
  * 3) Automatic detection of `lead` / `pm` waiting on a human decision in chat (even if the agent
  *    forgot to call `decision_record(action="ask_human")`), plus auto-clear once human replies!
  */
-async function monitorGovernanceDriftAndContext(orca) {
+export async function monitorGovernanceDriftAndContext(orca) {
   const runtimeSummary = [];
   const projects = listRegisteredProjects();
   const latestMcpMtimeMs = getLatestMcpSourceMtimeMs();
@@ -2130,7 +2152,8 @@ async function monitorGovernanceDriftAndContext(orca) {
       const sessionIds = members.map((m) => m.orca_chat_session_id).filter(Boolean);
       const recordMap = lookupOrcaSessionRecordsBatch(sessionIds);
       const tailStateMap = lookupOrcaSessionTailStateBatch(sessionIds);
-      const activeEpicId = snap.epics?.[0]?.id || null;
+      // Registration order cannot identify the subject of a conversation.
+      const activeEpicId = snap.epics?.length === 1 ? snap.epics[0].id : null;
 
       for (const m of members) {
         if (!m.orca_chat_session_id) continue;
@@ -2179,7 +2202,7 @@ async function monitorGovernanceDriftAndContext(orca) {
               `gov-periodic-drift:${p.project_id}:${m.role}:${m.orca_chat_session_id}:${latestMcpMtimeMs}`,
               {
                 title: `Team-Hub · ${p.name}（${m.label || m.role} 预设或 MCP 更新）`,
-                body: `【${m.label || m.role}】主会话 #${shortSid(m.orca_chat_session_id)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请检查 MCP 是否需要重载。' : '可在原对话中切换，无需重新绑定。'}`,
+                body: `【${m.label || m.role}】主会话 #${shortSid(m.orca_chat_session_id)}：${drift.reasons.join('；')}。${drift.mcp_drifted ? '请在原聊天核实 team_status 的运行版本，恢复方法见面板。' : '可在原对话中切换，无需重新绑定。'}`,
                 cooldownMs: 15 * 60_000,
               }
             );
@@ -2192,21 +2215,23 @@ async function monitorGovernanceDriftAndContext(orca) {
             );
             const liveUpdMs = Number(liveCli.updatedAt || 0);
             const topGovForProject = snap.top_governance_role || 'lead';
+            const mainState = liveCli.workingMode === 'monitoring' && liveCli.mainAgentState
+              ? liveCli.mainAgentState : liveCli.state;
             const detected =
-              m.role === topGovForProject || liveCli.state === 'waiting' || liveCli.state === 'blocked'
+              m.role === topGovForProject || mainState === 'waiting' || mainState === 'blocked'
                 ? detectHumanDecisionNeededInMessage(activity.lastAssistantMessage, {
-                    state: liveCli.state,
+                    state: mainState,
                     role: m.role,
                   })
                 : { needed: false };
 
             // Auto-clear older `auto_chat_detect` alerts if user already replied in chat directly
             for (const hd of pendingForRole) {
-              if (hd.source !== 'auto_chat_detect') continue;
+              if (hd.source !== 'auto_chat_detect' || hd.session_id !== m.orca_chat_session_id) continue;
               const hdMs = Date.parse(hd.created_at || 0);
               const userAlreadyMovedOn =
-                liveCli.state === 'working' ||
-                (liveUpdMs > hdMs + 5000 && !detected.needed);
+                (liveCli.state === 'working' && liveCli.workingMode !== 'monitoring') ||
+                (liveUpdMs > hdMs + 5000 && !detected.needed && liveCli.workingMode !== 'monitoring');
               if (userAlreadyMovedOn) {
                 runImmediateTransaction(entry.db, (tx) => {
                   resolveHumanDecision(tx, {
@@ -2231,28 +2256,20 @@ async function monitorGovernanceDriftAndContext(orca) {
                   epicId: activeEpicId,
                   role: m.role,
                   source: 'auto_chat_detect',
+                  state: mainState,
                   sessionId: m.orca_chat_session_id,
                   sourceKey,
                   question: detected.question,
                   options: detected.options || [],
-                  context: activity.lastAssistantMessage.slice(0, 600),
+                  context: activity.lastAssistantMessage,
                   nowIso: utcNow(),
                 })
               );
               if (createdRes.created) {
                 anyHumanDecisionChanged = true;
               }
-              if (createdRes.decision?.status === 'PENDING') {
-                await notifyHumanOnce(
-                  orca,
-                  `hdec-remind:${p.project_id}:${createdRes.decision.id}`,
-                  {
-                    title: `🔔【等你拍板】${p.name} · ${m.label || m.role}`,
-                    body: createdRes.decision.question.slice(0, 160),
-                    cooldownMs: 5 * 60_000,
-                  }
-                );
-              }
+              // HUMAN_DECISION_REQUESTED owns the desktop alert. A later
+              // observation of the same card must not issue a second one.
             }
           }
         }
@@ -2283,7 +2300,7 @@ async function monitorGovernanceDriftAndContext(orca) {
  * that existed before a plugin restart or upgrade. Enqueues into `pending_deliveries`
  * and drains cleanly under the single-primary-session + governance hard-lock rules.
  */
-async function reconcilePendingBacklog(orca, { projectId = null, force = false } = {}) {
+export async function reconcilePendingBacklog(orca, { projectId = null, force = false } = {}) {
   const projects = projectId
     ? listRegisteredProjects().filter((p) => p.project_id === projectId)
     : listRegisteredProjects();
@@ -2303,6 +2320,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
       // 1) OPEN Epic with 0 active (non-cancelled) tasks -> enqueue `pm`
       for (const ep of epics) {
         if (ep.status === 'OPEN') {
+          if (topGovBacklogRole === 'pm' && ep.created_by === 'pm') continue;
           const activeCount = tasks.filter(
             (t) => t.epic_id === ep.id && t.status !== 'CANCELLED'
           ).length;
@@ -2319,7 +2337,7 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
             role: topGovBacklogRole, epicId: ep.id,
             dedupTag: `epic:${ep.id}:ready`,
             subject: `Epic 待终审：${ep.id}`,
-            note: `Epic ${ep.id}「${ep.title}」工单已合并，请核对分工提醒、派工与独验证据，按原件复验后终审汇报。`,
+            note: `Epic ${ep.id}「${ep.title}」工单已合并，请核对原件与独验证据，亲自终验。内容未变时复用已有验证，仅复核变化与风险。`,
           });
         }
       }
@@ -2371,20 +2389,25 @@ async function reconcilePendingBacklog(orca, { projectId = null, force = false }
       const nowIso = utcNow();
       runImmediateTransaction(entry.db, (tx) => {
         for (const item of targets) {
-          if (!force && wasRecentlyWokenForTag(tx, item.role, item.dedupTag, { subject: item.subject })) {
-            continue;
-          }
-          enqueuePendingDelivery(tx, {
+          // The durable receipt identifies this round even after a restart.
+          // Subject and cooldown alone would mask a new submission or rework.
+          // Preserve the live event identity and original owner when recovery
+          // is the first producer of the acceptance request.
+          const ready = item.epicId && !item.taskId && tx.prepare(
+            "SELECT id FROM events WHERE event_type='EPIC_READY_FOR_LEAD' AND epic_id=? ORDER BY id DESC LIMIT 1"
+          ).get(item.epicId);
+          const queued = enqueuePendingDelivery(tx, {
             targetRole: item.role,
             targetSessionId: item.role === 'lead' ? reportAddress(tx, item) : null,
-            dedupKey: `reconcile:${item.dedupTag}`,
+            triggerEventId: ready?.id ?? null,
+            dedupKey: ready ? `epic:${item.epicId}:ready_for_lead` : `reconcile:${item.dedupTag}`,
             subject: item.subject,
             body: item.note,
             urgent: false,
             rotateRequested: false,
             nowIso,
           });
-          enqueuedCount += 1;
+          if (queued && !queued.coalesced) enqueuedCount += 1;
         }
       });
     } catch (err) {
@@ -2514,7 +2537,17 @@ async function applyLayoutAfterProvision(orca, projectId, roles = null, { before
   return result;
 }
 
-export default async function activate(orca) {
+// Repeated host callbacks must not register a second watcher or drain twice.
+let activation;
+export default function activate(orca) {
+  return activation ??= startPlugin(orca).catch(async error => {
+    await disposePlugin();
+    activation = null;
+    throw error;
+  });
+}
+
+async function startPlugin(orca) {
   orca.log('Team-Hub worker activating');
   let changedRuntime = true;
   try {
@@ -3662,6 +3695,7 @@ export default async function activate(orca) {
           projectName,
           role,
           subject: `Team-Hub 唤醒：${role}`,
+          taskId:input.taskId, epicId:input.epicId, purpose:input.purpose, reasonKey:input.reasonKey,
           note,
           focus: Boolean(input?.focus),
         });
@@ -3700,13 +3734,13 @@ export default async function activate(orca) {
     })
   );
 
-  // Gracefully restart stale team-hub MCP server.js processes started before the latest upgrade
+  // Compatibility handler for older panels. Inspection only.
   disposables.push(
     orca.panels.handle('team-hub.restartStaleMcp', async () => {
       try {
         const res = await restartStaleMcpProcesses();
         orca.panels.post('team-hub.updated', {
-          reason: 'stale_mcp_restarted',
+          reason: 'mcp_checked',
           utc_now: utcNow(),
         });
         return res;
@@ -4038,6 +4072,13 @@ export default async function activate(orca) {
         const projectId = input?.projectId;
         const role = normalizeRole(input?.role);
         if (!projectId || !role) throw new Error('projectId and role are required.');
+        // A note alone describes the operator's explicit recovery click.
+        // Scoped messages and explicit progress still follow notification policy.
+        if (input.purpose || input.taskId || input.epicId) {
+          return await wakeRoleInOrca(orca, {projectId,role,subject:`手动恢复唤醒：${role}`,
+            note:String(input.note || '请核对原单并继续执行。').trim(),taskId:input.taskId,
+            epicId:input.epicId,purpose:input.purpose,reasonKey:input.reasonKey});
+        }
         const entry = await getProjectDbById(projectId);
         if (!entry) throw new Error(`Project "${projectId}" not found.`);
         const nowIso = utcNow();
@@ -4198,7 +4239,7 @@ export default async function activate(orca) {
           pruneObsoleteQueuedDeliveries(tx, role, { nowIso });
         });
         const queuedRows = webQueue(listQueuedDeliveries(entry.db, role), member);
-        const bundle = coalesceQueuedDeliveriesForRole(groupDeliveries(queuedRows)[0]);
+        let bundle = coalesceQueuedDeliveriesForRole(groupDeliveries(queuedRows)[0]);
 
         const targetUrl =
           input?.webChatUrl !== undefined && String(input.webChatUrl).trim()
@@ -4238,6 +4279,10 @@ export default async function activate(orca) {
           };
         }
 
+        if (bundle) {
+          bundle = currentBundle(entry.db,role,bundle);
+          if (!bundle) return {sent:false,reason:'superseded'};
+        }
         const message = buildWebChatPushMessage({
           projectName,
           role: member.role,
@@ -4501,6 +4546,13 @@ export default async function activate(orca) {
 }
 
 export async function deactivate() {
+  if (!activation) return;
+  await activation;
+  try { await disposePlugin(); }
+  finally { activation = null; }
+}
+
+async function disposePlugin() {
   if (eventWatchTimer) {
     clearInterval(eventWatchTimer);
     eventWatchTimer = null;
