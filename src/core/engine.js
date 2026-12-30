@@ -10,6 +10,7 @@ import {
 import {
   getProjectDbById,
   getProjectDbForWorktree,
+  readRegistry,
   runImmediateTransaction,
   utcNow,
 } from './db.js';
@@ -35,6 +36,7 @@ import {
 import { collectRetro, finishRetro, readRetroEvidence, retroStatus } from './retro.js';
 import { roleGuide, RETRO_ROLE, defaultDelivery } from './playbooks.js';
 import { getTemplate, listTemplates } from './templates.js';
+import { captureStart, governanceWarnings, observeMissingStarts, saveStart } from './governance-checks.js';
 
 /**
  * Team-Hub Core State Machine Engine.
@@ -1360,9 +1362,21 @@ function sweepStaleLeasesInTx(db, { nowIso, actorRole = 'system', actorSource = 
   return reclaimed;
 }
 
+function checkEpic(db, epicId, { finalCommitSha, ...options }) {
+  const epic = db.prepare('SELECT * FROM epics WHERE id=?').get(epicId);
+  if (!epic) return [];
+  if (finalCommitSha) epic.final_commit_sha = finalCommitSha;
+  const rows = db.prepare('SELECT * FROM tasks WHERE epic_id=?').all(epicId);
+  const taskMap = new Map(rows.map(task => [task.id, task]));
+  const claims = getClaimHistoryMap(db);
+  const deps = getTaskDependencyMap(db);
+  const tasks = rows.map(task => hydrateTask(task, deps, taskMap, claims));
+  return governanceWarnings(db, [epic], tasks, options);
+}
+
 export function buildBoardSnapshot(
   db,
-  { epicId = null, includeEvents = true, eventLimit = 30, nowIso, reclaimed = [], viewerRole = null }
+  { epicId = null, includeEvents = true, eventLimit = 30, nowIso, reclaimed = [], viewerRole = null, inspectTrees = false }
 ) {
   const epicRows = epicId
     ? db.prepare(`SELECT * FROM epics WHERE id = ? ORDER BY created_at DESC`).all(epicId)
@@ -1519,6 +1533,7 @@ export function buildBoardSnapshot(
     governance_mode: governanceMode,
     top_governance_role: topGovernanceRole,
     governance_note: governanceNote,
+    governance_warnings: governanceWarnings(db, epics, tasks, { inspectTrees }),
     templates: listTemplates(),
     dep_sync_config: depSyncConfig,
     counts,
@@ -1599,7 +1614,8 @@ export async function getTeamStatus({
     if (!['retro','pm'].includes(identity.role)) {
       throw new TeamHubError('PERMISSION_DENIED', '仅独立复盘和总控可查看批次证据。');
     }
-    return { role_guide: roleGuide(identity.role), finding_codes:FINDINGS, retro_batch: readRetroEvidence(entry.db, retroBatchId) };
+    const merged = identity.role === 'pm' && isMergedPmGovernance(entry.db);
+    return { role_guide: roleGuide(identity.role, { merged }), finding_codes:FINDINGS, retro_batch: readRetroEvidence(entry.db, retroBatchId) };
   }
 
   const reclaimed = runImmediateTransaction(entry.db, (db) => {
@@ -1612,6 +1628,9 @@ export async function getTeamStatus({
     return swept;
   });
 
+  if (isGovernanceRole(identity.role)) {
+    observeMissingStarts(entry.db, entry.projectId, readRegistry(env).projects?.[entry.projectId]?.worktrees, nowIso, epicId);
+  }
   const board = buildBoardSnapshot(entry.db, {
     epicId,
     includeEvents,
@@ -1619,6 +1638,7 @@ export async function getTeamStatus({
     nowIso,
     reclaimed,
     viewerRole: identity.role,
+    inspectTrees: isGovernanceRole(identity.role),
   });
   attachSessionRuntimes(board.members, env);
 
@@ -1644,7 +1664,7 @@ export async function getTeamStatus({
 
 export async function getProjectBoardById(
   projectId,
-  { epicId = null, includeEvents = true, eventLimit = 50, sweep = true, env = process.env, now } = {}
+  { epicId = null, includeEvents = true, eventLimit = 50, sweep = true, env = process.env, now, inspectTrees = includeEvents } = {}
 ) {
   const nowIso = utcNow(now);
   const entry = await getProjectDbById(projectId, { env, now: nowIso });
@@ -1656,12 +1676,16 @@ export async function getProjectBoardById(
         sweepStaleLeasesInTx(db, { nowIso, actorRole: 'system', actorSource: 'daemon' })
       )
     : [];
+  if (inspectTrees && sweep) {
+    observeMissingStarts(entry.db, projectId, readRegistry(env).projects?.[projectId]?.worktrees, nowIso, epicId);
+  }
   const board = buildBoardSnapshot(entry.db, {
     epicId,
     includeEvents,
     eventLimit,
     nowIso,
     reclaimed,
+    inspectTrees,
   });
   return {
     project: {
@@ -1738,8 +1762,10 @@ export async function manageEpic({
         ? acceptanceCriteria
         : JSON.stringify(Array.isArray(acceptanceCriteria) ? acceptanceCriteria : []);
 
+    const start = captureStart(entry.projectId, readRegistry(env).projects?.[entry.projectId]?.worktrees, nowIso);
     const created = runImmediateTransaction(entry.db, (db) => {
       const id = nextSequenceId(db, 'epics', 'EPIC');
+      saveStart(db, id, start, nowIso);
       const branch =
         (integrationBranch && String(integrationBranch).trim()) ||
         `team/${id.toLowerCase()}`;
@@ -1760,7 +1786,7 @@ export async function manageEpic({
       touchHeartbeat(db, identity, { status: 'online', nowIso });
       return hydrateEpic(db.prepare(`SELECT * FROM epics WHERE id = ?`).get(id));
     });
-    return { identity, epic: created };
+    return { identity, epic: created, governance_warnings: governanceWarnings(entry.db, [created], []) };
   }
 
   if (action === 'set_integration_branch') {
@@ -1802,6 +1828,9 @@ export async function manageEpic({
     throw new TeamHubError('INVALID_INPUT', `Invalid final_commit_sha "${finalCommitSha}".`);
   }
 
+  const warnings = verdict === 'approve' ? checkEpic(entry.db, epicId, {
+    finalizing: true, finalCommitSha, report: note || undefined, inspectTrees: true,
+  }) : [];
   const reviewed = runImmediateTransaction(entry.db, (db) => {
     const epic = db.prepare(`SELECT * FROM epics WHERE id = ?`).get(epicId);
     if (!epic) throw new TeamHubError('NOT_FOUND', `Epic "${epicId}" not found.`);
@@ -1816,13 +1845,13 @@ export async function manageEpic({
         .prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE epic_id = ? AND status != 'CANCELLED'`)
         .get(epicId).cnt;
       if (totalTasks === 0) {
-        throw new TeamHubError('INVALID_STATE', `尚不能通过 ${epicId}：该 Epic 下还没有已合并的工单。`);
+        throw new TeamHubError('INVALID_STATE', `尚不能通过 ${epicId}：该 Epic 下还没有已合并的工单。`, { governance_warnings: warnings });
       }
       if (unfinished.length > 0) {
         throw new TeamHubError(
           'INVALID_STATE',
           `尚不能通过 ${epicId}：还有 ${unfinished.length} 张工单未合并，请等全部工单合并完成后再终审。`,
-          { unfinished }
+          { unfinished, governance_warnings: warnings }
         );
       }
     }
@@ -1846,7 +1875,7 @@ export async function manageEpic({
     return hydrateEpic(db.prepare(`SELECT * FROM epics WHERE id = ?`).get(epicId));
   });
 
-  return { identity, epic: reviewed };
+  return { identity, epic: reviewed, governance_warnings: warnings };
 }
 
 /**
@@ -2844,7 +2873,8 @@ export async function reviewTask({
     return hydrateSingleTask(db, taskId);
   });
 
-  return { identity, mode: 'pm_gate', task: reviewed };
+  return { identity, mode: 'pm_gate', task: reviewed,
+    governance_warnings: governanceWarnings(entry.db, [{ id: reviewed.epic_id }], [reviewed], { report: '' }) };
 }
 
 /**
@@ -3577,7 +3607,9 @@ export async function notifyRole({
     };
   });
 
-  return { identity, notification };
+  const warnings = notification.epic_id && isGovernanceRole(identity.role)
+    ? checkEpic(entry.db, notification.epic_id, { report: cleanMsg, inspectTrees: true }) : [];
+  return { identity, notification, governance_warnings: warnings };
 }
 
 /**
@@ -3812,6 +3844,9 @@ export async function humanReviewEpic({
   const entry = await getProjectDbById(projectId, { env, now: nowIso });
   if (!entry) throw new TeamHubError('NOT_FOUND', `Project "${projectId}" not found.`);
 
+  const warnings = verdict === 'approve' ? checkEpic(entry.db, epicId, {
+    finalizing: true, finalCommitSha, report: note || undefined, inspectTrees: true,
+  }) : [];
   const epic = runImmediateTransaction(entry.db, (db) => {
     const existing = db.prepare(`SELECT * FROM epics WHERE id = ?`).get(epicId);
     if (!existing) throw new TeamHubError('NOT_FOUND', `Epic "${epicId}" not found.`);
@@ -3826,13 +3861,13 @@ export async function humanReviewEpic({
         .prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE epic_id = ? AND status != 'CANCELLED'`)
         .get(epicId).cnt;
       if (totalTasks === 0) {
-        throw new TeamHubError('INVALID_STATE', `尚不能通过 ${epicId}：该 Epic 下还没有已合并的工单。`);
+        throw new TeamHubError('INVALID_STATE', `尚不能通过 ${epicId}：该 Epic 下还没有已合并的工单。`, { governance_warnings: warnings });
       }
       if (unfinished.length > 0) {
         throw new TeamHubError(
           'INVALID_STATE',
           `尚不能通过 ${epicId}：还有 ${unfinished.length} 张工单未合并，请等全部工单合并完成后再终审。`,
-          { unfinished }
+          { unfinished, governance_warnings: warnings }
         );
       }
     }
@@ -3866,7 +3901,7 @@ export async function humanReviewEpic({
     return hydrateEpic(db.prepare(`SELECT * FROM epics WHERE id = ?`).get(epicId));
   });
 
-  return { actor: 'human', actor_source: actorSource, epic };
+  return { actor: 'human', actor_source: actorSource, epic, governance_warnings: warnings };
 }
 
 export async function humanAddTaskComment({
@@ -4006,6 +4041,7 @@ export function compactBoardForPanelIpc(board, { maxBytes = 700 * 1024 } = {}) {
     governance_mode: board.governance_mode || 'three_tier',
     top_governance_role: board.top_governance_role || 'lead',
     governance_note: board.governance_note || null,
+    governance_warnings: (board.governance_warnings || []).slice(0, 30),
     retro: board.retro || null,
     team_policy: board.team_policy,
     templates: board.templates,
@@ -4251,6 +4287,7 @@ export function compactTeamStatusForMcp(
     governance_mode: status.governance_mode || 'three_tier',
     top_governance_role: status.top_governance_role || 'lead',
     ...(status.governance_note ? { governance_note: status.governance_note } : {}),
+    governance_warnings: (status.governance_warnings || []).slice(0, 20),
     ...(sharedDepsSummary ? { shared_deps: sharedDepsSummary } : {}),
     counts: status.counts,
     epics: [...activeEpics, ...closedEpics.slice(0, 3)],

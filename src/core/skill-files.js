@@ -14,6 +14,7 @@ const roots = new Map([
 
 // Older builds wrote these exact originals without an install receipt.
 const previousSkills = new Set([
+  'd571b2f6ebabe587a380a018dba72484c143be7370dd5aaac9dd58a9cde212b6', // v1.1.0
   'd53a618d7e3beae58d3ee49ebeee38773b562520c3fafb8d8f5a0d169abbb0c0', // v1.0.3
   '4ed0ae01cdf6d93c083da1448ecdcb1e7647dff69b6d06fdfb4b3655a591ae31', // 1.1.0-rc.1
 ]);

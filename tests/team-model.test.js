@@ -15,7 +15,10 @@ import { collectRetro } from '../src/core/retro.js';
 import { groupDeliveries, protectedLeads, recentLeads, reportAddress, selectLead, webAddress, webQueue } from '../src/core/lead-routing.js';
 import { webChatRound, selectBestMatchingWebTab } from '../src/core/ego-web-bridge.js';
 import { handleJsonRpcMessage } from '../src/mcp/server.js';
-import { maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
+import { buildRoleHandoffMessage, buildRoleStartupPrompt, maybeAutoWakeOnNewEvents } from '../src/plugin/worker.js';
+import { compactBoardForPanelIpc, getProjectBoardById, humanReviewEpic } from '../src/core/engine.js';
+import { buildWebChatPushMessage } from '../src/core/ego-web-bridge.js';
+import './workspace-guidance.js';
 import { applyProjectWorktreeLayout } from '../src/core/worktree-layout.js';
 
 const web = 'https://gemini.google.com/u/0/app/dedicated';
@@ -302,6 +305,12 @@ test('five accepted outcomes per project make one durable, independent retro, in
     && row.evidence.artifact_refs[0] === 'evidence/offers.csv'));
   await assert.rejects(getTeamStatus(call('pricing',{retroBatchId:id})),{code:'PERMISSION_DENIED'});
   await assert.rejects(getTeamStatus(call('pm',{retroBatchId:'RETRO-other-123'})),{code:'NOT_FOUND'});
+  await updateMemberProfile({ env, projectId, role: 'lead', enabled: false });
+  const batch = await rpc({ wt, env }, 'pm', 'team_status', { retro_batch_id: id });
+  assert.match(batch.role_guide, /负责人亲审/);
+  assert.match(batch.role_guide, /总控负责拆单/);
+  await updateMemberProfile({ env, projectId, role: 'lead', enabled: true });
+  assert.doesNotMatch((await getTeamStatus(call('pm', { retroBatchId: id }))).role_guide, /负责人亲审/);
   await assert.rejects(create(a,{assigneeRole:'retro'}), { code:'INVALID_INPUT' });
   await assert.rejects(claimTask(call('retro')), {code:'PERMISSION_DENIED'});
   await assert.rejects(notifyRole(call('pricing',{targetRole:'pm',message:'spoof',retroBatchId:id})), {code:'PERMISSION_DENIED'});
@@ -492,6 +501,272 @@ async function rpc(f, role, name, args) {
   if(res.result.isError) throw Object.assign(new Error(result.error.message),{code:result.error.code});
   return result;
 }
+
+function gitAt(root, ...args) {
+  return execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args],
+    { encoding: 'utf8' }).trim();
+}
+
+async function deliver(f, task, options) {
+  const role = task.assignee_role;
+  const taskId = task.id;
+  if (task.on_demand) {
+    assert.ok(await ensureOnDemandMember(f.projectId, role, { env: f.env }));
+    f.wt[role] = f.db.prepare('SELECT worktree_path FROM member_profiles WHERE role=?').get(role).worktree_path;
+  }
+  const claim = await claimTask(f.call(role, { taskId }));
+  return submitTask(f.call(role, { taskId, leaseToken: claim.lease_token, summary: 'delivered', ...options }));
+}
+
+async function accept(f, task, mergeCommitSha = null) {
+  const taskId = task.id;
+  await reviewTask(f.call('pm', { taskId, verdict: 'approve', reviewNotes: 'verified', screenshotVerified: true }));
+  return mergeTask(f.call('pm', { taskId, mergeCommitSha, mergeNotes: 'reproduced' }));
+}
+
+test('delegation: personal diagnosis and explicit repair are distinct across startup, short handoff and web', async t => {
+  const f = await fixture(t);
+  const lead = { role: 'lead', notes: 'existing memory' };
+  for (const text of [buildRoleStartupPrompt(lead, f.wt.lead),
+    buildRoleHandoffMessage(lead, f.wt.lead, 'resume'), buildWebChatPushMessage(lead),
+    (await rpc(f, 'lead', 'team_status', {})).role_guide]) {
+    assert.match(text, /亲看原图.*复现.*证据、影响、轻重、改法和可复验标准/);
+    assert.match(text, /缺材料.*自己下结论.*不转派.*不自动立项整改.*不改稿/);
+    assert.match(text, /看看并改好.*先诊断.*正式派工.*复验/);
+    assert.match(text, /grilling.*推荐/);
+    assert.match(text, /全权处理.*只授权推进.*本次不用团队.*限当次.*门禁/);
+    assert.match(text, /旧规格.*最新业主决定.*暂停冲突写入.*保留成果.*总控.*正式派工/);
+  }
+  const pm = (await getTeamStatus(f.call('pm'))).role_guide;
+  assert.match(pm, /反复不达标.*跨审或换人/);
+  assert.doesNotMatch(pm, /负责人亲审/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM tasks').get().n, 0);
+  assert.deepEqual(listQueuedDeliveries(f.db, 'pm'), []);
+  assert.deepEqual((await getTeamStatus(f.call('lead'))).governance_warnings, []);
+  const review = await rpc(f, 'lead', 'epic_manage', { action:'create', title:'看看为什么这么烂',
+    goal:'负责人亲自审代码并终审', arch_spec:'禁止由负责人独自编码交付', source_session_id:'A' });
+  assert.deepEqual(review.governance_warnings, []);
+  const solo = await rpc(f, 'lead', 'epic_manage', { action:'create', title:'开发',
+    goal:'由负责人独自编码交付', arch_spec:'全权处理，直接做，大胆改', source_session_id:'A' });
+  assert.equal(solo.governance_warnings[0].code, 'SOLO_PLAN');
+  assert.match(solo.governance_warnings[0].message, /正式派执行单/);
+});
+
+test('delegation: legacy plans distinguish a self-assignment from prohibitions and personal inspection', async t => {
+  const f = await fixture(t, 'core_team');
+  for (const [spec, expected] of [
+    ['lead 在独立分支 design/purchase-ui 亲自制作并验证可运行的前台设计候选，独占该分支 web 的 Vue 和样式，禁止重复写入。', true],
+    ['lead 在独立分支亲自制作并验证可运行的前台设计候选。', true],
+    ['禁止负责人亲自制作', false],
+    ['负责人亲看原稿', false],
+  ]) {
+    const epicId = await f.epic('A', { archSpec: spec });
+    runImmediateTransaction(f.db, db => db.prepare('DELETE FROM meta WHERE key=?').run('governance_start:' + epicId));
+    const board = await getProjectBoardById(f.projectId, { env:f.env, epicId, sweep:false });
+    assert.equal(board.governance_warnings.some(w => w.code === 'SOLO_PLAN'), expected, spec);
+    const result = await rpc(f, 'lead', 'team_status', { epic_id: epicId });
+    assert.equal(result.governance_warnings.some(w => w.code === 'SOLO_PLAN'), expected, spec);
+    assert.equal(result.mcp_runtime.governance_checks, true);
+    assert.equal(result.tasks.length, 0);
+  }
+});
+
+test('delegation: first observation of old dirty trees survives repeat reads, DB reopen and new writes on the named branch', async t => {
+  const f = await fixture(t, 'core_team');
+  const root = f.wt.lead;
+  const epicId = await f.epic('A', { archSpec:'lead 在独立分支 design/purchase-ui 亲自制作并验证可运行的前台设计候选。' });
+  await f.epic('B');
+  gitAt(root, 'switch', '-qc', 'design/purchase-ui');
+  const key = 'governance_start:' + epicId;
+  runImmediateTransaction(f.db, db => db.prepare('DELETE FROM meta WHERE key=?').run(key));
+  const events = db => db.prepare('SELECT COUNT(*) n FROM events').get().n;
+  const count = events(f.db);
+  const readStart = db => db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value;
+  for (let i = 0; i < 8; i++) fs.writeFileSync(path.join(root, 'view-' + i + '.vue'), 'original ' + i);
+  await getProjectBoardById(f.projectId, { env:f.env, sweep:false });
+  assert.equal(readStart(f.db), undefined);
+  const status = () => rpc(f, 'lead', 'team_status', { epic_id: epicId });
+  const initial = await status();
+  assert.deepEqual(initial.governance_warnings.map(w => w.code), ['SOLO_PLAN']);
+  const baseline = readStart(f.db);
+  assert.equal(JSON.parse(baseline).lead.source, 'first_observation');
+  assert.equal(Object.keys(JSON.parse(baseline).lead.dirty).length, 8);
+  assert.doesNotMatch(baseline, /view-|original/);
+  fs.appendFileSync(path.join(root, 'view-3.vue'), ' resumed');
+  fs.writeFileSync(path.join(root, 'new.css'), 'new');
+  closeAllDbs();
+  const current = await status();
+  const [plan, change] = current.governance_warnings;
+  assert.equal(plan.code, 'SOLO_PLAN');
+  assert.equal(change.code, 'UNASSIGNED_CHANGE');
+  assert.match(change.message, /首次可信观察.*共 2 项.*暂停冲突写入.*保留成果/);
+  assert.match(change.message, /view-3.vue/);
+  assert.match(change.message, /new.css/);
+  assert.deepEqual((await status()).governance_warnings, current.governance_warnings);
+  const reopened = (await getProjectDbById(f.projectId, { env:f.env })).db;
+  assert.equal(readStart(reopened), baseline);
+  assert.equal(events(reopened), count);
+  assert.equal(fs.readFileSync(path.join(root, 'view-0.vue'), 'utf8'), 'original 0');
+});
+
+test('delegation: baseline excludes old dirty work, flags extra work with zero or review-only tasks, and renders once', async t => {
+  const f = await fixture(t, 'core_team');
+  const root = f.wt.lead;
+  fs.writeFileSync(path.join(root, 'old.js'), 'pre-existing');
+  const epicId = await f.epic('A', { goal: '实现支付页' });
+  const status = async () => (await rpc(f, 'lead', 'team_status', { epic_id: epicId })).governance_warnings;
+  assert.deepEqual(await status(), []);
+  gitAt(root, 'add', 'old.js');
+  gitAt(root, 'commit', '-qm', 'previous work');
+  assert.deepEqual(await status(), []);
+  fs.writeFileSync(path.join(root, 'new<item>.js'), 'current');
+  const [issue] = await status();
+  assert.equal(issue.code, 'UNASSIGNED_CHANGE');
+  assert.match(issue.message, /new<item>.js.*待核.*独立验收/);
+  assert.doesNotMatch(issue.message, /old.js/);
+  const { runInNewContext } = await import('node:vm');
+  const panel = fs.readFileSync(new URL('../src/plugin/panel.html', import.meta.url), 'utf8');
+  const element = { dataset: {}, html: [], set innerHTML(text) { this.html.push(text); } };
+  const render = runInNewContext(panel.match(/function esc\(v\)[\s\S]*?\n      }/)[0] + '\n' +
+    panel.match(/function renderGovernanceWarnings\(items\)[\s\S]*?\n      }/)[0] + '\nrenderGovernanceWarnings',
+    { document: { getElementById: () => element } });
+  const board = await getProjectBoardById(f.projectId, { env: f.env, sweep: false });
+  const items = compactBoardForPanelIpc(board).governance_warnings;
+  assert.deepEqual(items, [issue]);
+  render(items);
+  render(items);
+  assert.equal(element.html.length, 1);
+  assert.match(element.html[0], /分工提醒.*EPIC-001.*new&lt;item&gt;/);
+  render([]);
+  assert.equal(element.html.at(-1), '');
+  const task = await f.create(epicId, { title:'只读审查', assigneeRole:'qa_review', fileScope:['**'] });
+  await deliver(f, task, { artifactRefs:['report.md'] });
+  await accept(f, task);
+  const [missing, unchanged] = await status();
+  assert.equal(missing.code, 'MISSING_TASK');
+  assert.deepEqual(unchanged, issue);
+  const msg = await notifyRole(f.call('pm', { targetRole:'lead', epicId, message:'已完成开发并交付代码' }));
+  assert.ok(msg.governance_warnings.some(item => item.code === 'NO_EXECUTION'));
+  const result = await humanReviewEpic({ env:f.env, projectId:f.projectId, epicId, verdict:'approve', finalCommitSha:'a1234567' });
+  assert.deepEqual(result.governance_warnings.map(item => item.code), ['NO_EXECUTION','UNASSIGNED_CHANGE']);
+});
+
+test('delegation: a scoped owner quote applies to one Epic and leaves protected gates intact', async t => {
+  const f = await fixture(t);
+  const epicId = await f.epic('A', { goal:'由负责人独自制作', archSpec:'业主原话：这一次请你本人制作\n例外范围：draft.fig' });
+  fs.writeFileSync(path.join(f.wt.lead, 'draft.fig'), 'one');
+  const warnings = async () => (await getTeamStatus(f.call('lead', { epicId }))).governance_warnings;
+  assert.deepEqual(await warnings(), []);
+  const task = await f.create(epicId, { title:'制作视觉设计稿', decisionScope:'visual', fileScope:['**'] });
+  assert.equal(task.approval_state, 'pending');
+  await assert.rejects(claimTask(f.call('pricing', { taskId:task.id })), { code:'APPROVAL_REQUIRED' });
+  fs.writeFileSync(path.join(f.wt.lead, 'batch.yaml'), 'outside');
+  assert.match((await warnings())[0].message, /batch.yaml/);
+  assert.doesNotMatch((await warnings())[0].message, /draft.fig/);
+  const next = await f.epic('A', { goal:'由总控独自制作', archSpec:'全权处理' });
+  assert.equal((await getTeamStatus(f.call('lead', { epicId:next }))).governance_warnings[0].code, 'SOLO_PLAN');
+});
+
+test('delegation: concurrent Epics use branch evidence, never a project-wide guess or a review capture', async t => {
+  const f = await fixture(t, 'core_team');
+  const first = await f.epic('A', { goal: '检查页面实现', archSpec: '只读复现' });
+  const capture = path.join(f.wt.lead, 'screenshots');
+  fs.mkdirSync(capture);
+  fs.writeFileSync(path.join(capture, 'page.png'), 'evidence');
+  const report = await f.create(first, { title: '检查实现', assigneeRole: 'qa_review' });
+  await deliver(f, report, { artifactRefs: ['review.md'] });
+  await accept(f, report);
+  const issues = async () => (await getTeamStatus(f.call('lead'))).governance_warnings;
+  assert.deepEqual(await issues(), []);
+  const second = await f.epic('B', { goal: '实现新功能' });
+  gitAt(f.wt.pm, 'switch', '-qc', 'team/' + second.toLowerCase());
+  fs.writeFileSync(path.join(f.wt.pm, 'side.js'), 'change');
+  gitAt(f.wt.pm, 'add', 'side.js');
+  gitAt(f.wt.pm, 'commit', '-qm', 'unassigned');
+  assert.deepEqual((await issues()).map(item => [item.epic_id, item.code]), [[second, 'UNASSIGNED_CHANGE']]);
+  const final = await manageEpic(f.call('lead', { action:'finalize_review', epicId:first, verdict:'approve', note:'已完成评审' }));
+  assert.deepEqual(final.governance_warnings, []);
+});
+
+test('delegation: approved PM integration is quiet, extra changes need execution even with unrelated or cancelled work', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A');
+  const status = async () => (await getTeamStatus(f.call('pm', { epicId }))).governance_warnings;
+  const code = await f.create(epicId, { title: '实现首页', assigneeRole:'general_dev', deliveryKind:'code', fileScope:['src/**'] });
+  const dev = f.wt.general_dev;
+  fs.mkdirSync(path.join(dev, 'src'));
+  fs.writeFileSync(path.join(dev, 'src/home.js'), 'original');
+  gitAt(dev, 'add', 'src/home.js');
+  gitAt(dev, 'commit', '-qm', 'home');
+  const sha = gitAt(dev, 'rev-parse', 'HEAD');
+  await deliver(f, code, { commitSha:sha, branchName:'team/general_dev' });
+  gitAt(f.wt.pm, 'cherry-pick', sha);
+  const premature = await notifyRole(f.call('pm', { epicId, targetRole:'lead', message:'已验收首页' }));
+  assert.ok(premature.governance_warnings.some(item => item.code === 'PM_REVIEW'));
+  await accept(f, code, gitAt(f.wt.pm, 'rev-parse', 'HEAD'));
+  assert.deepEqual(await status(), []);
+  const cancelled = await f.create(epicId, { assigneeRole:'general_dev', title:'实现其他版本', fileScope:['**'] });
+  await arbitrateTask(f.call('pm', { action:'cancel', taskId:cancelled.id, reason:'cancel' }));
+  fs.appendFileSync(path.join(f.wt.pm, 'src/home.js'), '+extra');
+  fs.writeFileSync(path.join(f.wt.pm, 'config.yaml'), 'new');
+  const [extra] = await status();
+  assert.match(extra.message, /home.js/);
+  assert.match(extra.message, /config.yaml/);
+  const final = await manageEpic(f.call('lead', { action:'finalize_review', epicId, verdict:'approve' }));
+  assert.equal(final.governance_warnings[0].code, 'UNASSIGNED_CHANGE');
+});
+
+test('delegation: high-impact release needs current independent cross-review after every resubmission', async t => {
+  const f = await fixture(t);
+  const epicId = await f.epic('A');
+  const task = await f.create(epicId, { decisionScope:'global_rules', title:'实现规则', deliveryKind:'code' });
+  const taskId = task.id;
+  ownerChoice(f.db, f.db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+taskId).id, APPROVE);
+  const send = sha => deliver(f, task, { branchName:'team/pricing', commitSha:sha });
+  const warnings = async () => (await rpc(f, 'pm', 'team_status', {})).governance_warnings.map(row => row.code);
+  const cross = role => reviewTask(f.call(role, { taskId, mode:'cross_review', verdict:'LGTM', reviewNotes:'checked' }));
+  await send('ab112233');
+  assert.deepEqual(await warnings(), ['CROSS_REVIEW']);
+  await assert.rejects(cross('pricing'), { code:'SELF_REVIEW_FORBIDDEN' });
+  await cross('fact_check');
+  assert.deepEqual(await warnings(), []);
+  await reviewTask(f.call('pm', { taskId, verdict:'reject', reviewNotes:'update' }));
+  await send('bb112233');
+  assert.deepEqual(await warnings(), ['CROSS_REVIEW']);
+  await cross('fact_check');
+  await accept(f, task, 'cc112233');
+  assert.deepEqual(await warnings(), []);
+});
+
+test('delegation: real design task can cover an artifact, a review in the same scope cannot', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A');
+  const status = async () => (await getTeamStatus(f.call('pm', { epicId }))).governance_warnings;
+  const task = await f.create(epicId, { assigneeRole:'visual_design', title:'制作首页设计稿', fileScope:['home.fig'] });
+  fs.writeFileSync(path.join(f.wt.pm, 'home.fig'), 'delivered');
+  assert.equal((await status())[0].code, 'UNASSIGNED_CHANGE');
+  await deliver(f, task, { artifactRefs:['home.fig'], screenshots:['preview.png'] });
+  await accept(f, task);
+  assert.deepEqual(await status(), []);
+});
+
+test('delegation: all on-demand specialists reuse their profile and keep worker-only guides', async t => {
+  const f = await fixture(t, 'core_team');
+  const epicId = await f.epic('A');
+  for (const role of SPECIALISTS) {
+    await f.create(epicId, { title:'调研', assigneeRole: role });
+    assert.ok(await ensureOnDemandMember(f.projectId, role, { env:f.env }));
+    const member = f.db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
+    assert.equal(member.on_demand, 1);
+    assert.ok(!fs.existsSync(path.join(member.worktree_path, 'AGENTS.md')));
+    const text = buildRoleHandoffMessage(member, member.worktree_path, 'first', { isNewSession: true });
+    assert.doesNotMatch(text, /负责人亲审|总控负责拆单/);
+    assert.match(text, /task_claim/);
+    await f.create(epicId, { title:'复核', assigneeRole:role });
+    assert.ok(await ensureOnDemandMember(f.projectId, role, { env:f.env }));
+    assert.equal(f.db.prepare('SELECT worktree_path FROM member_profiles WHERE role=?').get(role).worktree_path, member.worktree_path);
+  }
+});
 
 test('routine research proceeds, all protected scopes wait for a positive owner choice', async t => {
   const f=await fixture(t);

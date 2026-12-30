@@ -16,6 +16,7 @@
 
 ### 第 1 步：拉取实时账本与自动回收超时租约
 1. 调用 `team_status(worktree_path="<pm_worktree>", execution_mode="autonomous")`。
+   先核对 `governance_mode`、`role_guide` 和 `governance_warnings`。普通总控只负责拆单、协调、独验、集成和回报。仅 `merged_pm` 同时负责亲看原件、复现、诊断和终审。纯评审不自动派整改单。明确整改先由负责人诊断，再按审批派执行岗。全权推进不授予代工权，明确本人制作或本次不用团队的例外仅限该次范围，各项门禁照常。
 2. 记录本次被系统自动回收的超时租约（`reclaimed_leases`）以及所有有效 `decisions` / `vetoes`。
 3. 若当前无任何 `OPEN` / `IN_PROGRESS` / `READY_FOR_LEAD` 的 Epic，直接输出简短巡检心跳并结束。
 
@@ -26,7 +27,7 @@
    - 核对修改文件是否越出工单 `file_scope`、是否违反任何 `VETO` 历史否决决策；
    - 核对 `evidence.tests_passed` 与测试日志；
    - 若 `requires_screenshot == true`，必须核查 `evidence.screenshots` 中的截图文件真实存在且符合视觉与交互标准。
-2. 对核心逻辑或高风险 UI 变更，若尚无 `cross_review_verdict`，可先派发给 `codex_be` 执行只读 `task_review(mode="cross_review")`（严禁让作者自审）。
+2. 高影响变更先由从未认领过该工单的独立执行岗只读核对当前版本，使用 `task_review(mode="cross_review")` 提交结论。核实跨审通过后再做总控独验。反复不达标时按原审批另岗跨审或换人。
 3. 给出正式结论：
    - 达标：调用 `task_review(worktree_path=..., task_id=..., mode="pm_gate", verdict="approve", screenshot_verified=<true/false>, review_notes=...)`。
    - 不达标：调用 `task_review(..., mode="pm_gate", verdict="reject", review_notes="<逐条给出可执行的修复点>")`（达到 `max_retries` 将自动升级为 `NEEDS_LEAD`）。
@@ -52,7 +53,7 @@
 ### 第 5 步：处理卡死单、废单、死锁升级与 Epic 终审汇总
 1. 若发现某个 `IN_PROGRESS` 工单长期无心跳或执行者已异常卡死：可调用 `task_arbitrate(worktree_path="<pm_worktree>", task_id=..., action="force_unlock", reason="...", reassign_role="<claude_ui|codex_be|grok_core>")` 强解并改派；重复或作废工单调用 `task_arbitrate(..., action="cancel", reason="...")`。
 2. 若存在 `NEEDS_LEAD` 死锁单：停止自动重试，整理清晰上下文（失败原因、重试记录、阻塞影响）列入“待 Lead 裁决清单”。
-3. 若 Epic 状态已变为 `READY_FOR_LEAD`：整理最终集成提交 SHA、全部已合并工单清单、测试与截图验收结果，输出给 `lead` 进行最终终审（`epic_manage(action="finalize_review")`）。
+3. 若 Epic 状态已变为 `READY_FOR_LEAD`，核对执行单、独验记录与分工提醒，整理集成提交、工单清单和验收证据。交 `top_governance_role` 按原件和同一标准复验，再执行 `epic_manage(action="finalize_review")`。
 
 ### 第 6 步：输出极简巡检摘要
 仅用结构化短表输出：
