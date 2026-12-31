@@ -1498,3 +1498,61 @@ test('PM discovery at worker startup does not need a queued event and keeps the 
     f.verify(0);
   } finally { await cold.deactivate(); }
 });
+
+for (const mode of ['ordinary','merged']) for (const conflict of ['workspaceKind','sessionId']) {
+  test('PM discovery refuses a conflicting native '+conflict+': '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    const location={workspaceId:f.row.id,workspaceKind:'git-worktree',executionHostId:'local'};
+    const changeOriginal=fields=>f.records.prepare("UPDATE agent_session_records SET record_json=? WHERE session_id='original'")
+      .run(JSON.stringify({provider:'codex',...fields}));
+    const valid={location,sessionId:'original'};
+    const invalid=conflict==='workspaceKind'
+      ? {...valid,location:{...location,workspaceKind:'folder'}}
+      : {...valid,sessionId:'different'};
+    for(let i=0;i<3;i++){
+      const id='folder-'+i;
+      const data=JSON.stringify({sessionId:id,provider:'codex',location:{workspaceKind:'folder',workspaceId:'folder:'+i}});
+      f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(id,data,'native-'+i);
+      f.openTab(id,'tab-'+i);
+    }
+    await f.read({agents:[],host:()=>[]});
+    await f.send('result-7');
+    await f.send('result-8');
+    f.openTab();
+    changeOriginal(invalid);
+    const first=await f.read();
+    t.diagnostic(JSON.stringify({mode,conflict,bound:!!f.chatBinding(),sends:first.split('S').length-1,
+      pending:f.queued().length,audits:f.audits().length}));
+    assert.doesNotMatch(first,/[SX]/);
+    assert.equal(f.chatBinding(),null);
+    assert.equal(f.audits().length,0);
+    f.verify(8);
+    assert.ok(f.queued().every(r=>!r.attempts));
+    changeOriginal(valid);
+    const late=await f.read({host(n){
+      if(n===2) changeOriginal(invalid);
+      return [{sessionId:'native',state:'done'}];
+    }});
+    assert.doesNotMatch(late,/[SX]/);
+    f.verify(8);
+    assert.equal(f.chatBinding(),null);
+    assert.equal(f.audits().length,0);
+    await f.read();
+    changeOriginal(valid);
+    assert.match(await f.read(),/S88R$/);
+    f.verify(0,8,1);
+    f.replay();
+    assert.equal(await f.read(),'');
+    assert.equal(f.audits().length,1);
+    await f.send('result-1');
+    assert.doesNotMatch(await f.read({host(n){
+      if(n===2) changeOriginal(invalid);
+      return [{sessionId:'native',state:'done'}];
+    }}),/[SX]/);
+    f.verify(1,8,1);
+    changeOriginal(valid);
+    assert.match(await f.read(),/S11R$/);
+    f.verify(0,9,2);
+    assert.equal(f.audits().length,1);
+  });
+}

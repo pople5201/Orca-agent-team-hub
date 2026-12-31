@@ -981,8 +981,8 @@ function uniquePmTab(tabs, member) {
   const candidates = pmTabs(tabs, member);
   if (candidates?.length !== 1) return null;
   const [tab] = candidates;
-  if (!tab.local || !tab.native || tab.switching || !tab.provider ||
-      tabs.some(t => t !== tab && (t.session_id === tab.session_id || t.tab_id === tab.tab_id ||
+  if (!tab.eligible || !tab.provider ||
+      tabs.some(t => t !== tab && (t.session_id === tab.session_id || t.declaredId === tab.session_id || t.tab_id === tab.tab_id ||
         (tab.adopted_native_id && t.adopted_native_id === tab.adopted_native_id)))) return null;
   return tab;
 }
@@ -1025,6 +1025,7 @@ async function pmObservation(orca, entry, member, tab) {
   const sameId = a => (!a.orcaSessionId || canonicalChatId(a.orcaSessionId) === tab.session_id) &&
     (!a.sessionId || [tab.session_id,tab.adopted_native_id].includes(canonicalChatId(a.sessionId)));
   const sameScope = a => (!a.hostId || a.hostId === 'local') &&
+    (!a.workspaceKind || a.workspaceKind === 'git-worktree') &&
     (!a.projectId || [binding.source.repoId,binding.source.projectId].includes(a.projectId)) &&
     (!a.repoId || a.repoId === binding.source.repoId) &&
     (!a.executionHostId || a.executionHostId === 'local') && (!a.worktreeId || a.worktreeId === binding.worktreeId) &&
@@ -1433,7 +1434,8 @@ export async function deliverCoalescedBundleForRole(
   const observe = (chats, live, record, binding) => ownerDeliveryEvidence({
     member, id: boundSessionId, record, chats, live, ...binding, started, allowMonitoring,
   });
-  const original = verifyChat ? readOrcaChat(boundSessionId)?.record : null;
+  const readBound = () => readOrcaChat(boundSessionId,{verifiedPm:autoPm})?.record;
+  const original = verifyChat ? readBound() : null;
   const binding = verifyChat ? await ownerWorkspace(orca, projectId, member, resolved.workspaces, autoPm) : resolved;
   if (!binding || (autoPm && !binding.source)) return { woken: false, via: 'queued_for_inventory', role };
   const live = await inspectWorkspaceLiveSessions(orca, binding.workspaceId, boundSessionId);
@@ -1523,7 +1525,7 @@ export async function deliverCoalescedBundleForRole(
       // also removes expired finals before checking identity and freshness.
       bundle = currentBundle(db,role,bundle,first.monitoring);
       if (!bundle) return {woken:false,via:'superseded',role};
-      const last = fresh && observe(fresh, current, readOrcaChat(boundSessionId)?.record, currentTree);
+      const last = fresh && observe(fresh, current, readBound(), currentTree);
       const profile = db.prepare('SELECT * FROM member_profiles WHERE role=?').get(role);
       const selected = last && route ? pick(fresh) : null;
       if (!last || last.identity !== first.identity || !registrationCurrent(currentTree.source) ||

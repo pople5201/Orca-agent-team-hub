@@ -145,7 +145,7 @@ export function lookupOrcaSessionRecord(orcaSessionId, { orcaDbPath = null, env 
 
 // A successful query with no matching row confirms deletion. A failed
 // read must instead defer delivery until Orca's inventory is available.
-export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env, delivery = true } = {}) {
+export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env, delivery = true, verifiedPm = false } = {}) {
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
   return withReadOnlyOrcaSessionDb(dbPath, (db) => {
     const rows = db
@@ -160,6 +160,7 @@ export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env, de
       )
       .all(cleanId);
     if (delivery && rows.length > 1) return null; // ambiguous open tabs are not proof of closure
+    if (verifiedPm && rows.length && !validPmRecord(rows[0], parseJsonSafe(rows[0].record_json))) return null;
     const record = hydrateOrcaSessionRow(rows[0]);
     // The display timestamp may fall back to a metadata edit. Only the
     // journal can establish subsequent activity on the conversation.
@@ -198,6 +199,21 @@ export function lookupOrcaSessionByIdOrNativeId(
   });
 }
 
+// Older Orca records omit the embedded ID or workspaceKind. An explicit
+// contradiction is never legacy evidence, even for an already auto-bound PM.
+function validPmRecord(row, data) {
+  const location = data?.location;
+  if (!location || data.stagedTargetSelection) return false;
+  return (!Object.hasOwn(data,'sessionId') || data.sessionId === row.session_id) &&
+    (!Object.hasOwn(data,'orcaSessionId') || data.orcaSessionId === row.session_id) &&
+    (!Object.hasOwn(location,'workspaceKind') || location.workspaceKind === 'git-worktree') &&
+    (!location.kind || ['git-worktree','worktree','git'].includes(location.kind)) &&
+    (!location.worktreeId || location.worktreeId === location.workspaceId) &&
+    (!data.kind || ['chat','structured'].includes(data.kind)) &&
+    [data.hostId,data.executionHostId,location.hostId,location.executionHostId]
+      .every(id => id == null || id === 'local');
+}
+
 // Discovery must see every open tab, including duplicate panes and tabs that
 // have not finished attaching. The history picker is intentionally paginated.
 export function openOrcaChatTabs(env = process.env) {
@@ -213,17 +229,14 @@ export function openOrcaChatTabs(env = process.env) {
       // never let an unrelated, well-formed folder hide a Git conversation.
       const location = data?.location;
       const folder = /^folder:[^\s]/.test(record.workspace_id) && !record.workspace_id.includes('::') &&
-        (!location.kind || location.kind === 'folder') && !location.worktreeId;
+        (!location.kind || location.kind === 'folder') &&
+        (!Object.hasOwn(location,'workspaceKind') || location.workspaceKind === 'folder') && !location.worktreeId;
       if (!record.tab_open || !record.session_id || record.session_id !== canonicalChatId(record.session_id) ||
           (!folder && (!record.workspace_path || !path.isAbsolute(record.workspace_path)))) {
         throw new Error('Incomplete tab');
       }
-      const local = [data.hostId, data.location?.hostId, data.location?.executionHostId]
-        .every(id => id == null || id === 'local');
-      const native = (!data.kind || ['chat','structured'].includes(data.kind)) &&
-        (!location.kind || ['git-worktree','worktree','git'].includes(location.kind));
       return { ...record, physical: folder ? null : canonSafe(record.workspace_path),
-        local, native, switching: Boolean(data.stagedTargetSelection),
+        eligible: !folder && validPmRecord(row,data), declaredId: data.sessionId,
         journal_activity_ms: Number(row.last_activity_at || 0) };
     });
   });
