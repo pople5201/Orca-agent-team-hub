@@ -241,6 +241,7 @@ export function priorWork(db, request) {
   const tasks = db.prepare(`SELECT t.*, e.payload_json FROM tasks t JOIN events e ON e.task_id=t.id
     WHERE e.event_type='TASK_CREATED' AND t.epic_id=? AND t.origin_event_id IS ?
       AND t.decision_scope=? AND t.decision_scope NOT IN (${gatedMarks}) AND t.status!='CANCELLED'
+      AND t.approval_state NOT IN ('pending','declined')
       AND NOT EXISTS (SELECT 1 FROM task_dependencies WHERE task_id=t.id)`)
     .all(epicId, originEventId, scope, ...PANEL_GATED_SCOPES);
   for (const t of tasks) {

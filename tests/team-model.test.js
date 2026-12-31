@@ -1060,10 +1060,15 @@ test('schema 7 migration rebuilds the guard trigger and preserves historical v6 
   assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,'7');
   const freshTrigger=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='guard_scoped_work'").get().sql;
   assert.match(freshTrigger,/OLD\.decision_scope IN \('funds', 'release', 'pricing', 'irreversible', 'model'\)/);
-  const pending=await create(a,{decisionScope:'permissions',title:'历史待批权限讨论',description:'old pending'});
-  const declined=await create(a,{decisionScope:'visual',title:'历史已拒绝视觉方向',description:'old declined'});
-  const approved=await create(a,{decisionScope:'architecture',title:'历史已批架构调整',description:'old approved'});
-  assert.ok([pending,declined,approved].every(task=>task.approval_state==='not_required'));
+  const pending=await create(a,{decisionScope:'permissions',title:'历史待批权限讨论',description:'old pending',workKey:'wk-perm'});
+  const declined=await create(a,{decisionScope:'visual',title:'历史已拒绝视觉方向',description:'old declined',workKey:'wk-visual'});
+  const approved=await create(a,{decisionScope:'architecture',title:'历史已批架构调整',description:'old approved',workKey:'wk-arch'});
+  const pendingFields=await create(a,{decisionScope:'permissions',title:'历史待批同字段权限',description:'old pending fields',fileScope:['src/permissions.js']});
+  const declinedFields=await create(a,{decisionScope:'visual',title:'历史已拒绝同字段视觉',description:'old declined fields',fileScope:['src/visual.js']});
+  const pendingDesc=await create(a,{decisionScope:'global_rules',title:'历史待批全局规则',description:'old pending description',workKey:'wk-desc'});
+  const declinedDesc=await create(a,{decisionScope:'product',title:'历史已拒绝产品方向',description:'old declined description',workKey:'wk-desc2'});
+  const legacyTasks=[pending,declined,approved,pendingFields,declinedFields,pendingDesc,declinedDesc];
+  assert.ok(legacyTasks.every(task=>task.approval_state==='not_required'));
   const legacyTrigger=`CREATE TRIGGER guard_scoped_work BEFORE UPDATE ON tasks
     WHEN OLD.decision_scope <> 'routine' AND (
       NEW.decision_scope <> OLD.decision_scope OR NEW.assignee_role <> OLD.assignee_role OR
@@ -1072,20 +1077,23 @@ test('schema 7 migration rebuilds the guard trigger and preserves historical v6 
       (NEW.status NOT IN ('PENDING','CANCELLED') AND NEW.approval_state <> 'approved'))
     BEGIN SELECT RAISE(ABORT, 'Protected work requires owner approval for this exact scope'); END`;
   const now=new Date().toISOString();
+  const legacyRows=[
+    [pending,'pending','HDEC-901','历史待批权限？','old pending','PENDING',null,null],
+    [declined,'declined','HDEC-902','历史视觉方向？','old declined','ANSWERED',DECLINE,now],
+    [approved,'approved','HDEC-903','历史架构调整？','old approved','ANSWERED',APPROVE,now],
+    [pendingFields,'pending','HDEC-904','历史待批同字段权限？','old pending fields','PENDING',null,null],
+    [declinedFields,'declined','HDEC-905','历史已拒绝同字段视觉？','old declined fields','ANSWERED',DECLINE,now],
+    [pendingDesc,'pending','HDEC-906','历史待批全局规则？','old pending description','PENDING',null,null],
+    [declinedDesc,'declined','HDEC-907','历史已拒绝产品方向？','old declined description','ANSWERED',DECLINE,now],
+  ];
   runImmediateTransaction(db,tx=>{
     tx.exec('DROP TRIGGER IF EXISTS guard_scoped_work');
-    tx.prepare("UPDATE tasks SET approval_state='pending', version=version+1, updated_at=? WHERE id=?").run(now,pending.id);
-    tx.prepare("UPDATE tasks SET approval_state='declined', version=version+1, updated_at=? WHERE id=?").run(now,declined.id);
-    tx.prepare("UPDATE tasks SET approval_state='approved', version=version+1, updated_at=? WHERE id=?").run(now,approved.id);
-    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
-      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'PENDING',NULL,?,NULL)`)
-      .run('HDEC-901',a,'task-gate:'+pending.id,'历史待批权限？',JSON.stringify([APPROVE,DECLINE]),'old pending',now);
-    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
-      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'ANSWERED',?,?,?)`)
-      .run('HDEC-902',a,'task-gate:'+declined.id,'历史视觉方向？',JSON.stringify([APPROVE,DECLINE]),'old declined',DECLINE,now,now);
-    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
-      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'ANSWERED',?,?,?)`)
-      .run('HDEC-903',a,'task-gate:'+approved.id,'历史架构调整？',JSON.stringify([APPROVE,DECLINE]),'old approved',APPROVE,now,now);
+    for(const [task,state,decisionId,question,context,status,choice,resolvedAt] of legacyRows){
+      tx.prepare('UPDATE tasks SET approval_state=?, version=version+1, updated_at=? WHERE id=?').run(state,now,task.id);
+      tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
+        VALUES (?,?,'pm','mcp_explicit',?,?,?,?,?,?,?,?)`)
+        .run(decisionId,a,'task-gate:'+task.id,question,JSON.stringify([APPROVE,DECLINE]),context,status,choice,now,resolvedAt);
+    }
     tx.prepare("UPDATE meta SET value='6', updated_at=? WHERE key='schema_version'").run(now);
     tx.exec(legacyTrigger);
   });
@@ -1117,7 +1125,11 @@ test('schema 7 migration rebuilds the guard trigger and preserves historical v6 
   assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(pending.id).approval_state,'pending');
   assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(declined.id).approval_state,'declined');
   assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(approved.id).approval_state,'approved');
-  assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,3);
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(pendingFields.id).approval_state,'pending');
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(declinedFields.id).approval_state,'declined');
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(pendingDesc.id).approval_state,'pending');
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(declinedDesc.id).approval_state,'declined');
+  assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,7);
   await assert.rejects(claimTask(call('pricing',{taskId:pending.id})),{code:'APPROVAL_REQUIRED'});
   await assert.rejects(claimTask(call('pricing',{taskId:declined.id})),{code:'APPROVAL_REQUIRED'});
   await assert.rejects(notifyRole(call('pm',{taskId:pending.id,targetRole:'pricing',message:'go'})),{code:'APPROVAL_REQUIRED'});
@@ -1126,6 +1138,54 @@ test('schema 7 migration rebuilds the guard trigger and preserves historical v6 
   assert.equal(freshNon.approval_state,'not_required');
   assert.equal(freshNon.is_ready,true);
   assert.ok((await claimTask(call('pricing',{taskId:freshNon.id}))).claimed);
+
+  // D1: held historical v6 non-gated tasks must never be reused or bypassed by a new v7 task.
+  const legacyIds=legacyTasks.map(task=>task.id);
+  const legacyState=()=>JSON.stringify(upgraded.prepare(
+    `SELECT id,decision_scope,approval_state,status,version,updated_at FROM tasks WHERE id IN (${legacyIds.map(()=>'?').join(',')}) ORDER BY id`
+  ).all(...legacyIds));
+  const decisionState=()=>JSON.stringify(upgraded.prepare(
+    'SELECT id,status,chosen_option,resolved_at FROM human_decisions ORDER BY id'
+  ).all());
+  const beforeD1Tasks=legacyState();
+  const beforeD1Decisions=decisionState();
+  assert.equal(upgraded.prepare("SELECT COUNT(*) n FROM human_decisions WHERE status='PENDING'").get().n,3);
+  const expectFreshNonGated=async(task,old,label)=>{
+    assert.notEqual(task.id,old.id,label);
+    assert.equal(task.decision_scope,old.decision_scope,label);
+    assert.equal(task.approval_state,'not_required',label);
+    assert.equal(task.is_ready,true,label);
+    assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions WHERE source_key=?').get('task-gate:'+task.id).n,0,label);
+    assert.ok((await claimTask(call('pricing',{taskId:task.id}))).claimed,label);
+  };
+  const rebuiltPendingFields=await create(a,{decisionScope:'permissions',title:'历史待批同字段权限',description:'old pending fields',fileScope:['src/permissions.js']});
+  await expectFreshNonGated(rebuiltPendingFields,pendingFields,'keyless pending fields');
+  const rebuiltDeclinedFields=await create(a,{decisionScope:'visual',title:'历史已拒绝同字段视觉',description:'old declined fields',fileScope:['src/visual.js']});
+  await expectFreshNonGated(rebuiltDeclinedFields,declinedFields,'keyless declined fields');
+  const rebuiltPendingKey=await create(a,{decisionScope:'permissions',title:'历史待批权限讨论',description:'old pending',workKey:'wk-perm'});
+  await expectFreshNonGated(rebuiltPendingKey,pending,'same work_key pending');
+  const rebuiltDeclinedKey=await create(a,{decisionScope:'visual',title:'历史已拒绝视觉方向',description:'old declined',workKey:'wk-visual'});
+  await expectFreshNonGated(rebuiltDeclinedKey,declined,'same work_key declined');
+  const rebuiltPendingDesc=await create(a,{decisionScope:'global_rules',title:'历史待批全局规则',description:'updated pending description',workKey:'wk-desc'});
+  await expectFreshNonGated(rebuiltPendingDesc,pendingDesc,'updated description pending');
+  const rebuiltDeclinedDesc=await create(a,{decisionScope:'product',title:'历史已拒绝产品方向',description:'updated declined description',workKey:'wk-desc2'});
+  await expectFreshNonGated(rebuiltDeclinedDesc,declinedDesc,'updated description declined');
+  const approvedAgain=(await createTask(call('pm',{epicId:a,assigneeRole:'pricing',title:'历史已批架构调整',
+    description:'old approved',decisionScope:'architecture',workKey:'wk-arch'}))).task;
+  assert.equal(approvedAgain.id,approved.id);
+  assert.equal(approvedAgain.reused,true);
+  assert.equal(approvedAgain.approval_state,'approved');
+  await assert.rejects(createTask(call('pm',{epicId:a,assigneeRole:'pricing',title:'历史已批架构调整',
+    description:'changed approved description',decisionScope:'architecture',workKey:'wk-arch'})),{code:'INVALID_INPUT'});
+  assert.equal(legacyState(),beforeD1Tasks);
+  assert.equal(decisionState(),beforeD1Decisions);
+  assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,7);
+  const settledPending=ownerChoice(upgraded,'HDEC-901',APPROVE);
+  assert.equal(settledPending.status,'ANSWERED');
+  assert.equal(settledPending.chosen_option,APPROVE);
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(pending.id).approval_state,'approved');
+  assert.ok((await claimTask(call('pricing',{taskId:pending.id}))).claimed);
+
   const freshGated=await create(a,{decisionScope:'funds',title:'升级后真实打款',description:'new funds'});
   assert.equal(freshGated.approval_state,'pending');
   assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions WHERE source_key=?').get('task-gate:'+freshGated.id).n,1);
