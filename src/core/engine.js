@@ -260,10 +260,27 @@ export function isOwnerReport(db, row) {
   return payload?.target_role === role && (role === 'lead' || payload.rerouted_from === 'lead');
 }
 
+export function autoBoundPm(db, sessionId) {
+  if (!sessionId) return false;
+  const latest = db.prepare(`SELECT actor_source,payload_json FROM events WHERE event_type='PRIMARY_SESSION_BOUND'
+    AND json_valid(payload_json) AND json_extract(payload_json,'$.role')='pm' ORDER BY id DESC LIMIT 1`).get();
+  return latest?.actor_source === 'pm_auto_bind' && parseJsonSafe(latest.payload_json,{}).session_id === sessionId;
+}
+
 // Include the address and the original event. A later result with the same text
 // (or a different destination) is independent. A missing receipt is not success.
 function deliveredReport(db, row) {
-  if (!row.dedup_key || !isOwnerReport(db, row)) return null;
+  if (!row.dedup_key) return null;
+  if (!isOwnerReport(db, row)) {
+    // A direct PM notification is ordinary work even for an acting owner.
+    // Its exact receipt still survives a manual bind or rebind, as long as
+    // the originating event itself was a direct notification to PM.
+    if (row.target_role !== 'pm' || !row.trigger_event_id ||
+        row.dedup_key !== 'notify:' + row.trigger_event_id) return null;
+    const source = db.prepare('SELECT event_type,payload_json FROM events WHERE id=?').get(row.trigger_event_id);
+    if (source?.event_type !== 'ROLE_NOTIFY_REQUESTED') return null;
+    if (parseJsonSafe(source.payload_json, {})?.target_role !== 'pm') return null;
+  }
   return db.prepare(`SELECT id FROM pending_deliveries
     WHERE target_role=? AND target_session_id IS ? AND trigger_event_id IS ? AND dedup_key=?
       AND subject=? AND body=? AND status='DELIVERED' AND delivered_at IS NOT NULL

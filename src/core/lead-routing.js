@@ -183,7 +183,7 @@ export function ownerDeliveryEvidence({ member, id, record, chats, live, workspa
   // Preserve the original headless, empty-inventory path for open idle tabs.
   // A missing result from an available source must not look like that path.
   if (!chat && (host || !live.unsupported || chats.length || workspaceId)) return null;
-  if (chat && (!sameMailbox(chat, record) || !['chat', 'structured'].includes(chat.kind) ||
+  if (chat && (!sameMailbox(chat, record, workspaceId) || !['chat', 'structured'].includes(chat.kind) ||
       (chat.state !== 'done' && chat.state !== 'idle' && !monitoring) ||
       (chat.mainAgentState != null && chat.mainAgentState !== 'done'))) return null;
   if (!host && (!live.unsupported || workspaceId)) return null;
@@ -237,7 +237,8 @@ export function selectLead({ member, requested, recent, chats, read = id => read
     const rec = read(id);
     const live = findPrimaryLive(chats, id, rec);
     if (rec === undefined || (checkOwner && (panesFor(chats, id, rec).length > 1 ||
-        (live && (!rec?.tab_open || !sameMailbox(live, rec) || !matches(root, rec.workspace_path)))))) {
+        (live && (!rec?.tab_open || !sameMailbox(live, rec, member.orca_workspace_id || undefined) ||
+          !matches(root, rec.workspace_path)))))) {
       return { id, web: false, hold: 'queued_for_inventory' };
     }
     if (!matchesOpenChat(id, root, rec, live)) continue;

@@ -20,7 +20,7 @@ import { EFFORT_LEVELS, getTemplate } from './templates.js';
 import { SPECIALISTS } from './governance.js';
 import { webAddress } from './lead-routing.js';
 import { canonicalChatId } from './context-monitor.js';
-import { TeamHubError } from './engine.js';
+import { isMergedPmGovernance, TeamHubError } from './engine.js';
 import { workspaceGuidance } from './workspace-guidance.js';
 import { gitWorktreesBase, localGitRoot, repoGit, verifyRegisteredRoot, verifyRoleWorktree } from './local-git-projects.js';
 
@@ -938,6 +938,42 @@ export async function updateMemberProfile({
       requires_screenshot: Boolean(updated.requires_screenshot),
     },
   };
+}
+
+// Automatic PM discovery is insert-only for an empty binding. The manual
+// picker below remains the sole way to replace a governance conversation.
+export function bindDiscoveredPm(entry, { member, merged, record, workspaceId, mcpMtime, stillCurrent }) {
+  return runImmediateTransaction(entry.db, db => {
+    const current = db.prepare("SELECT * FROM member_profiles WHERE role='pm'").get();
+    if (!current || current.orca_chat_session_id || JSON.stringify(current) !== JSON.stringify(member) ||
+        isMergedPmGovernance(db) !== merged) return false;
+    const meta = Object.fromEntries(db.prepare(
+      "SELECT key,value FROM meta WHERE key IN ('project_id','repo_root','removed_roles')"
+    ).all().map(r=>[r.key,r.value]));
+    const project = readRegistry().projects[entry.projectId];
+    if (!project || meta.project_id !== entry.projectId || meta.repo_root !== project.repo_root ||
+        JSON.parse(meta.removed_roles || '[]').includes('pm') ||
+        project.db_path !== entry.dbPath || project.worktrees?.pm !== current.worktree_path ||
+        db.prepare("SELECT 1 FROM member_profiles WHERE role!='pm' AND orca_chat_session_id=?").get(record.session_id) ||
+        !stillCurrent()) return false;
+
+    const now = utcNow();
+    const preset = JSON.stringify({agent:current.preferred_agent,model:current.preferred_model,effort:current.preferred_effort});
+    const changed = db.prepare(`UPDATE member_profiles SET orca_chat_session_id=?, orca_chat_last_used_at=?,
+      orca_workspace_id=COALESCE(NULLIF(orca_workspace_id,''),?), session_bound_agent=?, session_bound_model=?,
+      session_bound_effort=?, session_bound_mcp_mtime=?, session_bound_preset=?, updated_at=?
+      WHERE role='pm' AND tier='pm' AND enabled=1 AND manual_only=0 AND preferred_surface='chat'
+        AND chat_channel='orca' AND (orca_chat_session_id IS NULL OR orca_chat_session_id='')
+        AND (orca_workspace_id IS NULL OR orca_workspace_id='' OR orca_workspace_id=?) AND worktree_path=?`)
+      .run(record.session_id,now,workspaceId,record.provider,record.model,record.effort,
+        Math.floor(record.created_at_ms && record.created_at_ms+2000<mcpMtime ? record.created_at_ms : mcpMtime),
+        preset,now,workspaceId,current.worktree_path);
+    if (changed.changes !== 1) return false;
+    db.prepare(`INSERT INTO events (actor_role,actor_source,event_type,payload_json,created_at)
+      VALUES ('system','pm_auto_bind','PRIMARY_SESSION_BOUND',?,?)`)
+      .run(JSON.stringify({role:'pm',previous_session_id:null,session_id:record.session_id,merged}),now);
+    return true;
+  });
 }
 
 /**
