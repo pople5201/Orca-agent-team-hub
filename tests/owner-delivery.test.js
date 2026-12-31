@@ -226,12 +226,21 @@ if (args[0] === 'project' && args[1] === 'list') {
       dedupKey: r.dedup_key, subject: r.subject, body: r.body, ...changes,
     });
   });
+  const replayRows = (list, changes = {}) => runImmediateTransaction(db, tx => {
+    for (const r of list) enqueuePendingDelivery(tx, {
+      targetRole: r.target_role, targetSessionId: r.target_session_id, triggerEventId: r.trigger_event_id,
+      dedupKey: r.dedup_key, subject: r.subject, body: r.body, ...changes,
+    });
+  });
   const poll = async ({ fields = monitoring, agents = [detail(fields)], state = fields.state,
-    host, workspaces, projects, receipt = 'ok', concurrent = false } = {}) => {
+    host, workspaces, projects, receipt = 'ok', concurrent = false, inventoryResult } = {}) => {
     onProjects = projects;
     count = listings = 0;
     onWorkspace = workspaces;
     inventory(agents);
+    if (inventoryResult !== undefined) {
+      fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify(inventoryResult));
+    }
     fs.writeFileSync(trace, '');
     fs.writeFileSync(path.join(root, 'receipt'), receipt);
     onHost = host || (() => [{ sessionId: backup ? 'second' : 'native', state, stateStartedAt: Date.now() }]);
@@ -260,7 +269,7 @@ if (args[0] === 'project' && args[1] === 'list') {
     assert.ok(queued().every(r => r.attempts === 0 && !r.last_error), label);
     return result;
   };
-  return { projectId, tick, orca, notices, get db(){ return db; }, hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
+  return { projectId, tick, orca, notices, get db(){ return db; }, hold, verify, queued, poll, replay, replayRows, send, change, bind, detail, inventory, records, trees, row, workspace,
     repo, alias, main, projectRow, write, register, link, aliasOnly, workspaceCalls:()=>listings,
     durable,setup,prompts,tree,chatBinding:()=>db.prepare('SELECT orca_chat_session_id FROM member_profiles WHERE role=?').get(role).orca_chat_session_id,
     binding: () => db.prepare('SELECT orca_workspace_id FROM member_profiles WHERE role=?').get(role).orca_workspace_id,
@@ -1616,5 +1625,311 @@ for (const mode of ['ordinary','merged']) {
     f.verify(0,6,1);
     assert.equal(f.audits().length,1);
     assert.equal(await f.read(),'');
+  });
+}
+
+// B1: the CLI may report both the native worktree ID and the mapped host
+// workspace ID. Discovery and delivery must share the same valid identifiers.
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery keeps the mapped workspace ID through delivery: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    const mapped=f.detail({...done,workspaceId:f.workspace.id});
+    const start=performance.now(),calls=await f.read({agents:[mapped]});
+    observation(t,f,'mapped workspace ID '+mode,calls,start);
+    assert.match(calls,/S88R$/);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.verify(0,8,1);
+    assert.equal(await f.read({agents:[mapped]}),'');
+    f.verify(0,8,1);
+  });
+
+  test('PM discovery rejects a wrong CLI workspace ID and recovers: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    const wrong=f.detail({...done,workspaceId:'identity:wt2:local:wrong'});
+    const real=Date.now;
+    let elapsed=0;
+    try {
+      Date.now=()=>real()+elapsed;
+      for(let i=0;i<2;i++){
+        const calls=await f.read({agents:[wrong]});
+        assert.doesNotMatch(calls,/[SX]/);
+        assert.equal(f.chatBinding(),null);
+        assert.equal(f.audits().length,0);
+        f.verify(8);
+        assert.ok(f.queued().every(r=>!r.attempts));
+      }
+      elapsed+=16000;
+      const start=performance.now(),calls=await f.read();
+      observation(t,f,'wrong workspace recovery '+mode,calls,start);
+      assert.match(calls,/S88R$/);
+      assert.equal(f.chatBinding(),'original');
+      assert.equal(f.audits().length,1);
+      f.verify(0,8,1);
+      assert.equal(await f.read(),'');
+    } finally { Date.now=real; }
+  });
+}
+
+// B2: pagination, totals and errors are also reported inside the nested
+// scope object of host and CLI inventories.
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery holds envelope and scope inventory pages: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    const real=Date.now;
+    let elapsed=0;
+    const idle={sessionId:'native',state:'done',stateStartedAt:real()};
+    const scopes=[
+      {hasMore:true,nextCursor:'page-2'},{nextCursor:'page-2'},{hasMore:true},
+      {totalCount:2},{ok:false},{error:{code:'partial'}},
+    ];
+    try {
+      Date.now=()=>real()+elapsed;
+      const cases=[];
+      for(const scope of scopes){
+        cases.push({host:n=>n===2?{agents:[idle],scope}:[idle]});
+        cases.push({workspaces:n=>n===2?{workspaces:[f.workspace],scope}:{workspaces:[f.workspace]}});
+        cases.push({inventoryResult:{agents:[f.detail(done)],scope}});
+      }
+      let i=0;
+      for(const options of cases){
+        elapsed+=16000;
+        const calls=await f.read(options);
+        assert.doesNotMatch(calls,/[SX]/,String(i));
+        assert.equal(f.chatBinding(),null,String(i));
+        assert.equal(f.audits().length,0,String(i));
+        f.verify(8);
+        assert.ok(f.queued().every(r=>!r.attempts),String(i));
+        i++;
+      }
+      elapsed+=16000;
+      const start=performance.now(),calls=await f.read();
+      observation(t,f,'scoped inventory recovery '+mode,calls,start);
+      assert.match(calls,/S88R$/);
+      assert.equal(f.chatBinding(),'original');
+      assert.equal(f.audits().length,1);
+      f.verify(0,8,1);
+      assert.equal(await f.read(),'');
+    } finally { Date.now=real; }
+  });
+}
+
+// B3: every open tab's embedded sessionId/orcaSessionId and native handle
+// participates in cross-tab conflict checks. Legal unrelated folders remain fine.
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery refuses cross-tab identity conflicts: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    f.openTab('different','tab-different');
+    const folder=(fields,native='different-native')=>{
+      f.records.prepare("DELETE FROM agent_session_records WHERE session_id='different'").run();
+      f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('different',
+        JSON.stringify({provider:'codex',location:{workspaceKind:'folder',workspaceId:'folder:different'},...fields}),native);
+    };
+    const variants=[
+      [{sessionId:'different',orcaSessionId:'original'},'different-native'],
+      [{sessionId:'orca_session_id:original'},'different-native'],
+      [{sessionId:'native'},'different-native'],
+      [{sessionId:'bogus'},'different-native'],
+      [{sessionId:'different'},'native'],
+      [{sessionId:'different'},'original'],
+    ];
+    for(const [fields,native] of variants){
+      folder(fields,native);
+      const calls=await f.read();
+      assert.doesNotMatch(calls,/[SX]/,JSON.stringify(fields));
+      assert.equal(f.chatBinding(),null,JSON.stringify(fields));
+      assert.equal(f.audits().length,0);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+    }
+    folder({sessionId:'different',orcaSessionId:'different'});
+    const start=performance.now(),calls=await f.read();
+    observation(t,f,'legal folder recovery '+mode,calls,start);
+    assert.match(calls,/S88R$/);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.verify(0,8,1);
+    assert.equal(await f.read(),'');
+  });
+
+  test('PM discovery rechecks cross-tab conflicts before commit: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('different',
+      JSON.stringify({sessionId:'different',provider:'codex',
+        location:{workspaceKind:'folder',workspaceId:'folder:different'}}),'different-native');
+    f.openTab('different','tab-different');
+    const real=Date.now;
+    let elapsed=0;
+    try {
+      Date.now=()=>real()+elapsed;
+      const calls=await f.read({host(n){
+        if(n===2) f.records.prepare("UPDATE agent_session_records SET record_json=? WHERE session_id='different'")
+          .run(JSON.stringify({sessionId:'different',orcaSessionId:'original',provider:'codex',
+            location:{workspaceKind:'folder',workspaceId:'folder:different'}}));
+        return [{sessionId:'native',state:'done',stateStartedAt:Date.now()}];
+      }});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),null);
+      assert.equal(f.audits().length,0);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      f.records.prepare("UPDATE agent_session_records SET record_json=? WHERE session_id='different'")
+        .run(JSON.stringify({sessionId:'different',provider:'codex',
+          location:{workspaceKind:'folder',workspaceId:'folder:different'}}));
+      elapsed+=16000;
+      const start=performance.now(),retry=await f.read();
+      observation(t,f,'tab conflict recovery '+mode,retry,start);
+      assert.match(retry,/S88R$/);
+      assert.equal(f.chatBinding(),'original');
+      f.verify(0,8,1);
+    } finally { Date.now=real; }
+  });
+
+  test('PM discovery holds a bound chat when another open tab collides: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    assert.match(await f.read(),/S66R$/);
+    f.verify(0,6,1);
+    const put=(fields)=>f.records.prepare("UPDATE agent_session_records SET record_json=? WHERE session_id='other'")
+      .run(JSON.stringify({provider:'codex',location:{workspaceKind:'folder',workspaceId:'folder:other'},...fields}));
+    f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('other',
+      JSON.stringify({sessionId:'other',orcaSessionId:'original',provider:'codex',
+        location:{workspaceKind:'folder',workspaceId:'folder:other'}}),'other-native');
+    f.openTab('other','tab-other');
+    await f.send('result-7');
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    f.verify(1,6,1);
+    assert.ok(f.queued().every(r=>!r.attempts));
+    put({sessionId:'other'});
+    assert.match(await f.read(),/S11R$/);
+    f.verify(0,7,2);
+    assert.equal(f.audits().length,1);
+  });
+}
+
+// B5: a conflicting projectHostSetupId on host or CLI evidence holds both
+// discovery and dispatch. Omitting the optional field stays compatible.
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery refuses conflicting host setup IDs across checks: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    const real=Date.now;
+    let elapsed=0;
+    const live=extra=>({sessionId:'native',state:'done',stateStartedAt:Date.now(),...extra});
+    try {
+      Date.now=()=>real()+elapsed;
+      // Host agents.list, second discovery observation.
+      let calls=await f.read({host:n=>n===2?[live({projectHostSetupId:'unrelated-setup'})]:[live()]});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),null);
+      assert.equal(f.audits().length,0);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      assert.doesNotMatch(await f.read(),/[SX]/);
+      f.verify(8);
+      elapsed+=16000;
+      // CLI agent list, second discovery observation.
+      calls=await f.read({host(n){
+        if(n===2) f.inventory([f.detail({...done,projectHostSetupId:'unrelated-setup'})]);
+        return [live()];
+      }});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),null);
+      assert.equal(f.audits().length,0);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      elapsed+=16000;
+      // Host agents.list, final dispatch observation.
+      calls=await f.read({host:n=>n===4?[live({projectHostSetupId:'unrelated-setup'})]:[live()]});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),'original');
+      assert.equal(f.audits().length,1);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      // CLI agent list, final dispatch observation.
+      calls=await f.read({host(n){
+        if(n===2) f.inventory([f.detail({...done,projectHostSetupId:'unrelated-setup'})]);
+        return [live()];
+      }});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),'original');
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      // Recovery without the optional field delivers the eight once.
+      const start=performance.now(),retry=await f.read();
+      observation(t,f,'setup conflict recovery '+mode,retry,start);
+      assert.match(retry,/S88R$/);
+      f.verify(0,8,1);
+      assert.equal(f.audits().length,1);
+      assert.equal(await f.read(),'');
+    } finally { Date.now=real; }
+  });
+}
+
+// B4: exact successful receipts stay deduplicated across a manual pick or
+// rebind, while new events, addresses and bodies remain independent.
+for (const mode of ['ordinary','merged']) for (const picked of ['same','other']) {
+  test('PM discovery keeps exact receipts after manual '+picked+' pick: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.send('result-7');
+    await f.send('result-8');
+    const original=f.queued().map(r=>({...r}));
+    assert.equal(original.length,8);
+    const start=performance.now(),first=await f.read();
+    observation(t,f,'receipt initial '+mode+' '+picked,first,start);
+    assert.match(first,/S88R$/);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.verify(0,8,1);
+    await f.reopen();
+    const target=picked==='same'?'original':'picked';
+    if(picked==='other'){
+      const record=JSON.stringify({provider:'codex',createdAt:Date.now()-3600000,sessionId:'picked',
+        location:{workspaceId:f.row.id,workspaceKind:'git-worktree',executionHostId:'local'}});
+      f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('picked',record,'native-picked');
+      f.openTab('picked','tab-picked');
+    }
+    await bindPrimaryChatSession({projectId:f.projectId,role:'pm',sessionId:target});
+    assert.equal(f.chatBinding(),target);
+    const normal=picked==='same'?{}:{
+      agents:[f.detail({...done,orcaSessionId:'picked'})],
+      host:()=>[{sessionId:'native-picked',state:'done',stateStartedAt:Date.now()}],
+    };
+    for(let i=0;i<3;i++) assert.equal(await f.read(normal),'');
+    f.verify(0,8,1);
+    f.replayRows(original);
+    assert.equal(f.queued().length,0);
+    for(let i=0;i<3;i++) assert.equal(await f.read(normal),'');
+    f.verify(0,8,1);
+    assert.equal(f.audits().length,1);
+    if(picked==='same'){
+      // A new event with identical text is still delivered once.
+      await f.send('result-7');
+      assert.match(await f.read(),/S11R$/);
+      f.verify(0,9,2);
+    }
+    // Different addresses and bodies are independent, never swallowed.
+    f.replayRows([original[0]],{targetSessionId:'foreign'});
+    assert.equal(f.queued().length,1);
+    f.replayRows([{...original[0],body:original[0].body+' 变更'}]);
+    assert.equal(f.queued().length,2);
   });
 }

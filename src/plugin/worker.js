@@ -977,14 +977,28 @@ function pmTabs(tabs, member) {
   return tabs?.filter(t => t.physical === member.worktree_path);
 }
 
+function pmTabIdentity(tab) {
+  return new Set([tab.session_id, tab.declaredId, ...(tab.declaredIds || []), tab.adopted_native_id]
+    .map(canonicalChatId).filter(Boolean));
+}
+
 function uniquePmTab(tabs, member) {
   const candidates = pmTabs(tabs, member);
   if (candidates?.length !== 1) return null;
   const [tab] = candidates;
-  if (!tab.eligible || !tab.provider ||
-      tabs.some(t => t !== tab && (t.session_id === tab.session_id || t.declaredId === tab.session_id || t.tab_id === tab.tab_id ||
-        (tab.adopted_native_id && t.adopted_native_id === tab.adopted_native_id)))) return null;
+  const ids = pmTabIdentity(tab);
+  if (!tab.eligible || !tab.provider || !ids.size ||
+      tabs.some(t => t !== tab && (t.tab_id === tab.tab_id ||
+        [...pmTabIdentity(t)].some(id => ids.has(id))))) return null;
   return tab;
+}
+
+// Any conflicting or self-contradictory open tab holds the bound session too.
+function pmTabExclusive(member, sessionId) {
+  try {
+    const tab = uniquePmTab(openOrcaChatTabs(), member);
+    return Boolean(tab && tab.session_id === sessionId);
+  } catch { return false; }
 }
 
 function pmRegistration(entry, member) {
@@ -1012,6 +1026,7 @@ function pmAgentScope(a, binding) {
     (!a.workspaceKind || a.workspaceKind === 'git-worktree') &&
     (!a.projectId || [binding.source.repoId,binding.source.projectId].includes(a.projectId)) &&
     (!a.repoId || a.repoId === binding.source.repoId) &&
+    (!a.projectHostSetupId || a.projectHostSetupId === binding.source.setupId) &&
     (!a.executionHostId || a.executionHostId === 'local') && !a.stagedTargetSelection;
 }
 
@@ -1447,8 +1462,9 @@ export async function deliverCoalescedBundleForRole(
   // the exact original address is eligible for the monitoring exception.
   const allowMonitoring = checkOwner && address === boundSessionId;
   const observe = (chats, live, record, binding) => {
-    if (autoPm && (!record || !binding.source || [...chats,...live.agents]
-        .some(a=>refersToPm(a,record) && !pmAgentScope(a,binding)))) return null;
+    if (autoPm && (!record || !binding.source || !pmTabExclusive(member,boundSessionId) ||
+        [...chats,...live.agents]
+          .some(a=>refersToPm(a,record) && !pmAgentScope(a,binding)))) return null;
     return ownerDeliveryEvidence({
       member, id: boundSessionId, record, chats, live, ...binding, started, allowMonitoring,
     });

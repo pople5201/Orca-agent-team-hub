@@ -271,12 +271,15 @@ export function autoBoundPm(db, sessionId) {
 // (or a different destination) is independent. A missing receipt is not success.
 function deliveredReport(db, row) {
   if (!row.dedup_key) return null;
-  if (!isOwnerReport(db,row)) {
+  if (!isOwnerReport(db, row)) {
     // A direct PM notification is ordinary work even for an acting owner.
-    // Its exact receipt still survives a repeat of the originating event.
-    if (row.target_role !== 'pm' || !row.trigger_event_id || row.dedup_key !== 'notify:'+row.trigger_event_id) return null;
-    const pm = db.prepare("SELECT orca_chat_session_id FROM member_profiles WHERE role='pm'").get();
-    if (!autoBoundPm(db,pm?.orca_chat_session_id)) return null;
+    // Its exact receipt still survives a manual bind or rebind, as long as
+    // the originating event itself was a direct notification to PM.
+    if (row.target_role !== 'pm' || !row.trigger_event_id ||
+        row.dedup_key !== 'notify:' + row.trigger_event_id) return null;
+    const source = db.prepare('SELECT event_type,payload_json FROM events WHERE id=?').get(row.trigger_event_id);
+    if (source?.event_type !== 'ROLE_NOTIFY_REQUESTED') return null;
+    if (parseJsonSafe(source.payload_json, {})?.target_role !== 'pm') return null;
   }
   return db.prepare(`SELECT id FROM pending_deliveries
     WHERE target_role=? AND target_session_id IS ? AND trigger_event_id IS ? AND dedup_key=?

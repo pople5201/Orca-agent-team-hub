@@ -425,15 +425,16 @@ function inventoryError() {
 
 // Remote hosts can be offline without invalidating complete local rows.
 export function completeLocalInventory(result, rows) {
-  if (!result || result.truncated || result.hasMore || result.nextCursor || result.ok === false || result.error) return false;
-  if (rows && result.totalCount != null && result.totalCount !== rows.length) return false;
+  if (!result) return false;
   const coverage = result.hostScope;
   if (coverage != null && (!Array.isArray(coverage.hostIds) || !coverage.hostIds.includes('local') ||
       !Array.isArray(coverage.omittedHostIds) || coverage.omittedHostIds.includes('local'))) return false;
   const local = entry => (entry?.hostId ?? entry?.id ?? entry) === 'local';
+  // Pagination, totals and errors can be attached at the envelope or in scope.
   for (const scope of [result, result.scope]) {
     if (!scope) continue;
-    if (scope.truncated) return false;
+    if (scope.truncated || scope.hasMore || scope.nextCursor || scope.ok === false || scope.error) return false;
+    if (rows && scope.totalCount != null && scope.totalCount !== rows.length) return false;
     for (const list of [scope.offlineHosts, scope.unavailableHosts, scope.excludedHosts]) {
       if (list != null && (!Array.isArray(list) || list.some(local))) return false;
     }
@@ -621,10 +622,12 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery 
     });
     const parsed = JSON.parse(stdout.trim());
     const agents = parsed?.result?.agents;
-    if (localOnly && (parsed?.ok !== true || !completeLocalInventory(parsed))) return null;
+    if (localOnly && (parsed?.ok !== true || !Array.isArray(agents) ||
+        !completeLocalInventory(parsed, agents) || !completeLocalInventory(parsed.result, agents))) return null;
     // The panel wants one row per chat. Delivery must see conflicting panes
     // and distinguish a failed read from a successful empty inventory.
-    if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) && completeLocalInventory(parsed.result, agents) ? agents : null;
+    if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) &&
+      completeLocalInventory(parsed, agents) && completeLocalInventory(parsed.result, agents) ? agents : null;
     return normalizeLiveChats(agents);
   } catch {
     return forDelivery ? null : [];

@@ -203,9 +203,10 @@ export function lookupOrcaSessionByIdOrNativeId(
 // contradiction is never legacy evidence, even for an already auto-bound PM.
 function validPmRecord(row, data) {
   const location = data?.location;
+  const sameId = value => canonicalChatId(value) === row.session_id;
   if (!location || data.stagedTargetSelection) return false;
-  return (!Object.hasOwn(data,'sessionId') || data.sessionId === row.session_id) &&
-    (!Object.hasOwn(data,'orcaSessionId') || data.orcaSessionId === row.session_id) &&
+  return (!Object.hasOwn(data,'sessionId') || sameId(data.sessionId)) &&
+    (!Object.hasOwn(data,'orcaSessionId') || sameId(data.orcaSessionId)) &&
     (!Object.hasOwn(location,'workspaceKind') || location.workspaceKind === 'git-worktree') &&
     (!location.kind || ['git-worktree','worktree','git'].includes(location.kind)) &&
     (!location.worktreeId || location.worktreeId === location.workspaceId) &&
@@ -223,20 +224,32 @@ export function openOrcaChatTabs(env = process.env) {
         LEFT JOIN agent_session_records r ON r.session_id=t.session_id
         LEFT JOIN journal_chat_state j ON j.session_id=t.session_id`).all();
     return rows.map(row => {
-      const data = JSON.parse(row.record_json);
+      const data = parseJsonSafe(row.record_json, null);
       const record = hydrateOrcaSessionRow(row);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Incomplete tab');
+      // Every explicit embedded ID must name this same conversation. Never
+      // discard an orcaSessionId or accept a prefixed/native alias of another.
+      const declared = [];
+      for (const key of ['sessionId','orcaSessionId']) {
+        if (!Object.hasOwn(data, key) || data[key] == null) continue;
+        const id = canonicalChatId(data[key]);
+        if (!id || id !== record.session_id) throw new Error('Inconsistent tab');
+        declared.push(id);
+      }
       // A folder has no Git path. Keep its IDs for collision checks, but
       // never let an unrelated, well-formed folder hide a Git conversation.
-      const location = data?.location;
+      const location = data.location;
       const folder = /^folder:[^\s]/.test(record.workspace_id) && !record.workspace_id.includes('::') &&
-        (!location.kind || location.kind === 'folder') &&
-        (!Object.hasOwn(location,'workspaceKind') || location.workspaceKind === 'folder') && !location.worktreeId;
+        (!location?.kind || location.kind === 'folder') &&
+        (!Object.hasOwn(location || {},'workspaceKind') || location.workspaceKind === 'folder') &&
+        !location?.worktreeId;
       if (!record.tab_open || !record.session_id || record.session_id !== canonicalChatId(record.session_id) ||
           (!folder && (!record.workspace_path || !path.isAbsolute(record.workspace_path)))) {
         throw new Error('Incomplete tab');
       }
       return { ...record, physical: folder ? null : canonSafe(record.workspace_path),
-        eligible: !folder && validPmRecord(row,data), declaredId: data.sessionId,
+        eligible: !folder && validPmRecord(row,data), declaredId: declared[0] || null,
+        declaredIds: [...new Set(declared)],
         journal_activity_ms: Number(row.last_activity_at || 0) };
     });
   });
