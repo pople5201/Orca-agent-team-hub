@@ -1561,7 +1561,8 @@ test('PM discovery holds incomplete pages and duplicate native handles before bi
   const f=await pmFixture(t,{count:6,preset:false});
   for(let i=0;i<3;i++){
     assert.equal(await f.read(),'');
-    assert.equal(f.workspaceCalls(),0);
+    assert.equal(f.workspaceCalls(),i===0?1:0);
+    assert.equal(f.binding(),null);
     f.verify(6);
   }
   const {projects}=modernOwner(f,true,'project');

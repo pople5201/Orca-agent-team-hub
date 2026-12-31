@@ -1210,7 +1210,7 @@ function currentBundle(db,role,bundle,reportsOnly = false) {
  */
 export async function deliverCoalescedBundleForRole(
   orca,
-  { db, projectId, projectName, role, bundle, focus = false, loadChats = listLiveOrcaAgentsViaCli, skip = [] }
+  { db, projectId, projectName, role, bundle, focus = false, loadChats = listLiveOrcaAgentsViaCli, skip = [], pmAlreadyPrompted = false }
 ) {
   const candidate = role === 'lead' ||
     (role === 'pm' && isMergedPmGovernance(db));
@@ -1219,7 +1219,10 @@ export async function deliverCoalescedBundleForRole(
   const nativePm = role === 'pm' && db.prepare("SELECT * FROM member_profiles WHERE role='pm' AND chat_channel='orca'").get();
   const autoPm = nativePm && autoBoundPm(db,nativePm.orca_chat_session_id);
   const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, role, {
-    skipInventory: Boolean(nativePm && !nativePm.orca_chat_session_id),
+    // With no workspace ID, keep the first read and its concurrent manual
+    // binding check. Only skip repeat lookups for the same waiting rows.
+    skipInventory: Boolean(nativePm && !nativePm.orca_chat_session_id &&
+      (nativePm.orca_workspace_id || pmAlreadyPrompted)),
     allowBind: !reportRows.length && !(nativePm && (!nativePm.orca_chat_session_id || autoPm)),
   });
   const member = resolved.member;
@@ -1879,6 +1882,7 @@ async function drainPendingDeliveries(orca, { projectId = null, targetRole = nul
                 projectName: p.name,
                 role,
                 bundle,
+                pmAlreadyPrompted: role === 'pm' && rows.every(r=>r.last_error?.startsWith('governance_session_unbound:')),
                 focus,
               });
               results.push({ project_id: p.project_id, project_name: p.name, ...res });
