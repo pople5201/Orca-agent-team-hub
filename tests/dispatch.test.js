@@ -62,6 +62,9 @@ const arg = k => args[args.indexOf(k)+1];
 const log = row => fs.appendFileSync(file,JSON.stringify(row)+'\\n');
 if(args[0]==='agent' && args[1]==='installed') {
   process.stdout.write(JSON.stringify({ok:true,result:{agents:['codex']}}));
+} else if(args[0]==='worktree' || args[0]==='project'){
+  const data=JSON.parse(fs.readFileSync(__dirname+'/registration'));
+  process.stdout.write(JSON.stringify({ok:true,result:data[args[0]+' '+args[1]]}));
 } else if(args[0]==='agent' && args[1]==='list') {
   const agents=JSON.parse(fs.readFileSync(__dirname+'/live'));
   process.stdout.write(JSON.stringify({ok:true,result:{agents}}));
@@ -72,6 +75,32 @@ if(args[0]==='agent' && args[1]==='installed') {
 } else {log({to:'unexpected'});process.exitCode=2;}
 `,{mode:0o700});
   fs.writeFileSync(log,'');
+  // A real registration is required when the panel exposes workspaces.
+  // Change the round on the final host read, after a complete initial check.
+  async function registeredOwner(onLastRead) {
+    const projectId='project', repoId='local', hostId='local';
+    const setup={id:repoId,repoId,projectId,hostId,path:repo,kind:'git',setupState:'ready'};
+    const row=dir=>({id:repoId+'::'+dir,path:dir,repoId,projectId,hostId,
+      projectHostSetupId:setup.id,isMainWorktree:dir===repo});
+    const tree=row(wt[owner]);
+    fs.writeFileSync(root+'/registration',JSON.stringify({
+      'project setups':{setups:[setup]}, 'project list':{projects:[{id:projectId,kind:'git',sourceRepoIds:[repoId]}]},
+      'worktree list':{worktrees:[row(repo),tree]},
+    }));
+    const addr=targets[owner];
+    await updateMemberProfile({projectId:project.project_id,role:owner,orcaWorkspaceId:tree.id,env});
+    live(addr,'working',{workingMode:'monitoring',mainAgentState:'done'});
+    let calls=0;
+    host.host.has=k=>['workspace.list','project.list','agents.list'].includes(k);
+    host.host.call=async k=>{
+      if(k==='workspace.list') return {workspaces:[{id:tree.id,path:tree.path,projectId,hostId,kind:'worktree'}]};
+      if(k==='project.list') return {projects:[{id:projectId,kind:'git',path:repo,hostId}]};
+      assert.equal(k,'agents.list');
+      if(++calls===2) await onLastRead();
+      return {agents:[{sessionId:'native-'+addr,state:'working',stateStartedAt:Date.now()}]};
+    };
+    return ()=>calls;
+  }
   const mode = s=>fs.writeFileSync(root+'/mode',s);
   const live = (id,state,extra={})=>fs.writeFileSync(root+'/live',JSON.stringify(id?[{kind:'chat',hostId:'local',
     orcaSessionId:id,agent:'codex',state,worktreeId:'local::'+wt[owner],updatedAt:Date.now(),...extra}]:[]));
@@ -106,7 +135,7 @@ if(args[0]==='agent' && args[1]==='installed') {
   };
   const review=(task_id,verdict='approve')=>rpc('pm','task_review',{task_id,mode:'pm_gate',verdict,review_notes:'read source'});
   const merge=task_id=>rpc('pm','task_merge',{task_id,merge_notes:'checked typo'});
-  return {get db(){return db;},upgrade,dev,owner,targets,wt,merged,tick,host,projectId,sent,queued,mode,live,create,notify,rpc,
+  return {get db(){return db;},registeredOwner,upgrade,dev,owner,targets,wt,merged,tick,host,projectId,sent,queued,mode,live,create,notify,rpc,
     submit,review,merge,epicId,callCount:()=>calls};
 }
 
@@ -910,12 +939,16 @@ for(const mode of ['manual','automatic','reconcile']) test('final state changes 
   await f.notify('新成果保留',{task_id:task.id,purpose:'result'});
   let reopened;
   f.host.host.has=k=>k==='workspace.list';
-  f.host.host.call=async()=>{
-    if(!reopened) reopened=await f.create({title:'next scope',decision_scope:'architecture'});
-    return {workspaces:[]};
-  };
+  f.host.host.call=async()=>({workspaces:[]});
+  await f.tick();
+  assert.equal(f.sent('A').length,0);
+  assert.ok(f.queued('lead').every(row=>!row.attempts));
+  const reads=await f.registeredOwner(async()=>{
+    reopened=await f.create({title:'next scope',decision_scope:'architecture'});
+  });
   if(mode==='reconcile') await worker.reconcilePendingBacklog(f.host,{projectId:f.projectId,force:true});
   else await f.tick();
+  assert.equal(reads(),2);
   assert.equal(reopened.approval_state,'pending');
   await f.tick();
   const mail=f.sent('A');

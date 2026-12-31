@@ -140,15 +140,15 @@ function withReadOnlyOrcaSessionDb(orcaDbPath, fn) {
 export function lookupOrcaSessionRecord(orcaSessionId, { orcaDbPath = null, env = process.env } = {}) {
   const cleanId = canonicalChatId(orcaSessionId);
   if (!cleanId) return null;
-  return readOrcaChat(cleanId, { orcaDbPath, env })?.record ?? null;
+  return readOrcaChat(cleanId, { orcaDbPath, env, delivery: false })?.record ?? null;
 }
 
 // A successful query with no matching row confirms deletion. A failed
 // read must instead defer delivery until Orca's inventory is available.
-export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env } = {}) {
+export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env, delivery = true } = {}) {
   const dbPath = orcaDbPath || getOrcaAgentSessionDbPath(env);
   return withReadOnlyOrcaSessionDb(dbPath, (db) => {
-    const row = db
+    const rows = db
       .prepare(
         `SELECT r.session_id, r.adopted_native_id, r.record_json,
                 t.tab_id, j.last_activity_at
@@ -156,10 +156,15 @@ export function readOrcaChat(cleanId, { orcaDbPath = null, env = process.env } =
          LEFT JOIN agent_session_tabs t ON t.session_id = r.session_id
          LEFT JOIN journal_chat_state j ON j.session_id = r.session_id
          WHERE r.session_id = ?
-         LIMIT 1`
+         LIMIT 2`
       )
-      .get(cleanId);
-    return { record: hydrateOrcaSessionRow(row) };
+      .all(cleanId);
+    if (delivery && rows.length > 1) return null; // ambiguous open tabs are not proof of closure
+    const record = hydrateOrcaSessionRow(rows[0]);
+    // The display timestamp may fall back to a metadata edit. Only the
+    // journal can establish subsequent activity on the conversation.
+    if (delivery && record) record.journal_activity_ms = Number(rows[0].last_activity_at || 0);
+    return { record };
   });
 }
 
@@ -601,6 +606,11 @@ export function findPrimaryLive(agents, sessionId, record) {
     const raw = canonicalChatId(a.sessionId);
     return raw === sid || Boolean(nativeId && raw === nativeId);
   }) || null;
+}
+
+export function monitoringOnly(chat) {
+  return chat?.kind === 'chat' && chat.state === 'working' &&
+    chat.workingMode === 'monitoring' && chat.mainAgentState === 'done';
 }
 
 export function sessionDeliveryHold(runtime, state) {
