@@ -1933,3 +1933,191 @@ for (const mode of ['ordinary','merged']) for (const picked of ['same','other'])
     assert.equal(f.queued().length,2);
   });
 }
+
+// B6: an already bound PM keeps its exact target verified. A second legal
+// idle chat in the same tree must not silence it, while busy, duplicate and
+// conflicting evidence still hold delivery until it can be verified again.
+const boundSecondWindow = (f, {id='second-pm', native='native-second', adopted=native}={}) => {
+  f.records.prepare('DELETE FROM agent_session_tabs WHERE session_id=?').run(id);
+  f.records.prepare('DELETE FROM agent_session_records WHERE session_id=?').run(id);
+  f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(id,
+    JSON.stringify({sessionId:id,provider:'codex',createdAt:Date.now()-3600000,
+      location:{workspaceId:f.row.id,workspaceKind:'git-worktree',executionHostId:'local'}}),adopted);
+  f.openTab(id,'tab-'+id);
+  return {
+    cli(state='done'){
+      return f.detail({...done,state,orcaSessionId:id,sessionId:native,updatedAt:Date.now()});
+    },
+    host(state='done'){
+      return {sessionId:native,state,stateStartedAt:Date.now()};
+    },
+  };
+};
+const boundOptions = (f,second,state='done') => ({
+  agents:[f.detail(done), second.cli(state)],
+  host:()=>[{sessionId:'native',state:'done',stateStartedAt:Date.now()}, second.host(state)],
+});
+
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery bound target keeps delivering with a second idle chat: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:0});
+    f.openTab();
+    const bound=await f.read();
+    assert.doesNotMatch(bound,/[SX]/);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.verify(0);
+    const second=boundSecondWindow(f);
+    for(let i=1;i<=8;i++) await f.send('result-'+i);
+    await f.reopen();
+    const options=boundOptions(f,second);
+    const first=await f.read(options);
+    assert.match(first,/S88R$/);
+    f.verify(0,8,1);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.equal(f.binding(),f.workspace.id);
+    assert.equal(f.notices.filter(n=>n.body.includes('手动选择')).length,0);
+    for(let i=0;i<4;i++){
+      const repeat=await f.read(options);
+      assert.doesNotMatch(repeat,/[SX]/);
+      f.verify(0,8,1);
+      assert.equal(f.chatBinding(),'original');
+      assert.equal(f.audits().length,1);
+    }
+  });
+
+  test('PM discovery bound target keeps existing receipts with a second idle chat: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    const initial=f.queued().map(r=>({...r}));
+    assert.match(await f.read(),/S66R$/);
+    f.verify(0,6,1);
+    const second=boundSecondWindow(f);
+    await f.send('result-7');
+    await f.send('result-8');
+    const options=boundOptions(f,second);
+    const calls=await f.read(options);
+    assert.match(calls,/S22R$/);
+    f.verify(0,8,2);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.replayRows(initial);
+    assert.equal(f.queued().length,0);
+    assert.equal(await f.read(options),'');
+    f.verify(0,8,2);
+  });
+
+  test('PM discovery bound target accepts a late idle second chat before send: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:0});
+    f.openTab();
+    await f.read();
+    assert.equal(f.chatBinding(),'original');
+    await f.send('result-1');
+    await f.send('result-2');
+    let second;
+    const original=f.detail(done);
+    const calls=await f.read({agents:[original],host(n){
+      if(n===2){
+        second=boundSecondWindow(f);
+        f.inventory([original,second.cli()]);
+      }
+      return [{sessionId:'native',state:'done',stateStartedAt:Date.now()},
+        ...(second?[second.host()]:[])];
+    }});
+    assert.ok(second);
+    assert.match(calls,/S22R$/);
+    f.verify(0,2,1);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(boundOptions(f,second)),'');
+    f.verify(0,2,1);
+  });
+
+  test('PM discovery bound target waits for busy second chat then delivers once: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:0});
+    f.openTab();
+    await f.read();
+    assert.equal(f.chatBinding(),'original');
+    const second=boundSecondWindow(f);
+    await f.send('result-1');
+    await f.send('result-2');
+    for(let i=0;i<3;i++){
+      const calls=await f.read(boundOptions(f,second,'working'));
+      assert.doesNotMatch(calls,/[SX]/);
+      f.verify(2);
+      assert.ok(f.queued().every(r=>!r.attempts));
+      assert.equal(f.chatBinding(),'original');
+      assert.equal(f.audits().length,1);
+    }
+    const calls=await f.read(boundOptions(f,second,'done'));
+    assert.match(calls,/S22R$/);
+    f.verify(0,2,1);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(boundOptions(f,second,'done')),'');
+    f.verify(0,2,1);
+  });
+
+  test('PM discovery bound target holds duplicate or colliding tabs and recovers once: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:0});
+    f.openTab();
+    await f.read();
+    assert.equal(f.chatBinding(),'original');
+    for(let i=1;i<=8;i++) await f.send('result-'+i);
+    const hold=async label=>{
+      const calls=await f.read();
+      assert.doesNotMatch(calls,/[SX]/,label);
+      f.verify(8);
+      assert.ok(f.queued().every(r=>!r.attempts),label);
+      assert.equal(f.chatBinding(),'original',label);
+      assert.equal(f.audits().length,1,label);
+    };
+    f.openTab('original','tab-dup');
+    await hold('duplicate target');
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE tab_id='tab-dup'").run();
+    boundSecondWindow(f,{id:'second-pm',native:'native-second',adopted:'native'});
+    await hold('handle collision');
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='second-pm'").run();
+    f.records.prepare("DELETE FROM agent_session_records WHERE session_id='second-pm'").run();
+    f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('broken',
+      JSON.stringify({sessionId:'broken',orcaSessionId:'original',provider:'codex',
+        location:{workspaceKind:'folder',workspaceId:'folder:broken'}}),'broken-native');
+    f.openTab('broken','tab-broken');
+    await hold('contradictory tab');
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='broken'").run();
+    f.records.prepare("DELETE FROM agent_session_records WHERE session_id='broken'").run();
+    boundSecondWindow(f,{id:'third-pm',native:'native-third'});
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='third-pm'").run();
+    f.openTab('third-pm','tab');
+    await hold('duplicate tab id');
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='third-pm'").run();
+    f.records.prepare("DELETE FROM agent_session_records WHERE session_id='third-pm'").run();
+    const calls=await f.read();
+    assert.match(calls,/S88R$/);
+    f.verify(0,8,1);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(),'');
+    f.verify(0,8,1);
+  });
+
+  test('PM discovery bound target lets a manual pick recover the original chat: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:0});
+    f.openTab();
+    await f.read();
+    assert.equal(f.chatBinding(),'original');
+    boundSecondWindow(f,{id:'second-pm',native:'native-second',adopted:'native'});
+    for(let i=1;i<=8;i++) await f.send('result-'+i);
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    f.verify(8);
+    assert.ok(f.queued().every(r=>!r.attempts));
+    await bindPrimaryChatSession({projectId:f.projectId,role:'pm',sessionId:'original'});
+    assert.equal(f.chatBinding(),'original');
+    assert.match(await f.read(),/S88R$/);
+    f.verify(0,8,1);
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(),'');
+    f.verify(0,8,1);
+  });
+}

@@ -993,11 +993,19 @@ function uniquePmTab(tabs, member) {
   return tab;
 }
 
-// Any conflicting or self-contradictory open tab holds the bound session too.
+// A bound target only needs its own exact tab and no cross-tab identity or
+// handle collisions. Another legal chat in the same tree must not silence it;
+// a busy chat there is still held by ownerDeliveryEvidence.
 function pmTabExclusive(member, sessionId) {
   try {
-    const tab = uniquePmTab(openOrcaChatTabs(), member);
-    return Boolean(tab && tab.session_id === sessionId);
+    const tabs = openOrcaChatTabs();
+    const targets = tabs.filter(t => t.session_id === sessionId);
+    if (targets.length !== 1) return false;
+    const [tab] = targets;
+    if (tab.physical !== member.worktree_path || !tab.eligible || !tab.provider) return false;
+    const ids = pmTabIdentity(tab);
+    return ids.size > 0 && !tabs.some(t => t !== tab &&
+      (t.tab_id === tab.tab_id || [...pmTabIdentity(t)].some(id => ids.has(id))));
   } catch { return false; }
 }
 
