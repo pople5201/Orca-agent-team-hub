@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { closeAllDbs, getProjectDbById, runImmediateTransaction } from '../src/core/db.js';
-import { provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
+import { bindPrimaryChatSession, provisionGitTeamProject, updateMemberProfile } from '../src/core/provision.js';
 import {
   enqueuePendingDelivery, getTeamStatus, listQueuedDeliveries, manageEpic, notifyRole,
 } from '../src/core/engine.js';
@@ -45,7 +45,22 @@ async function fixture(t, mode, dual = false, preset = true, backup = false, unb
   execFileSync('git', ['init', '-qb', 'main', repo]);
   execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
     'commit', '--allow-empty', '-qm', 'fixture']);
-  const project = await provisionGitTeamProject({ repoPath: repo, templateId: merged ? 'lite_tool' : 'core_team' });
+  const discover = typeof unbound === 'object' && unbound;
+  const options = { repoPath: repo, templateId: merged ? 'lite_tool' : 'core_team' };
+  let project;
+  if (discover?.existing && process.env.TEAM_HUB_TEST_BASE) {
+    const old = path.join(root, 'previous');
+    fs.mkdirSync(old);
+    const archive = execFileSync('git',['archive','7984cbdb','src','package.json','orca-plugin.json','skills'],
+      {cwd:new URL('../',import.meta.url),maxBuffer:16*1024*1024});
+    execFileSync('tar',['-xf','-','-C',old],{input:archive});
+    const prior = await import(path.join(old,'src/core/provision.js'));
+    project = await prior.provisionGitTeamProject(options);
+    (await import(path.join(old,'src/core/db.js'))).closeAllDbs();
+  } else {
+    project = await provisionGitTeamProject(options);
+    if (discover?.existing) closeAllDbs();
+  }
   const tree = name => project.members.find(m => m.role === name).worktree_path;
   const projectId = project.project_id;
   const worktree = tree(role), worktreeId = (dual ? 'repo::' : 'local::') + worktree;
@@ -92,7 +107,10 @@ async function fixture(t, mode, dual = false, preset = true, backup = false, unb
   const change = fields => records.prepare('UPDATE agent_session_records SET record_json=?').run(record(fields));
   const bind = (chat, orcaWorkspaceId = workspaceId) =>
     updateMemberProfile({ projectId, role, orcaWorkspaceId, orcaChatSessionId: chat });
-  if (!unbound) await bind(id, preset ? workspaceId : null);
+  if (discover) {
+    records.prepare("DELETE FROM agent_session_tabs WHERE session_id=?").run(id);
+    if (preset) await bind(null);
+  } else if (!unbound) await bind(id, preset ? workspaceId : null);
   const status = await getTeamStatus({ worktreePath: tree('pm') });
   assert.equal(status.governance_mode, merged ? 'merged_pm' : 'three_tier');
   const addressed = lead && (!unbound || unbound === 'addressed');
@@ -145,6 +163,7 @@ if (args[0] === 'project' && args[1] === 'list') {
   fs.writeFileSync(__dirname+'/trees',JSON.stringify(saved));
   output({worktree});
 } else if (args[0] === 'agent' && args[1] === 'list') {
+  if (args.includes('--environment') && args[args.indexOf('--environment')+1] !== 'local') process.exit(2);
   mark('L');
   const inventory = JSON.parse(fs.readFileSync(__dirname + '/inventory'));
   if (inventory.agents === null) process.exit(1);
@@ -152,7 +171,7 @@ if (args[0] === 'project' && args[1] === 'list') {
 } else if (args[0] === 'orchestration' && args[1] === 'send') {
   const arg = flag => args[args.indexOf(flag) + 1];
   const body = arg('--body');
-  const hits = body.match(/result-[1-5]/g) || [];
+  const hits = body.match(/result-[1-8]/g) || [];
   if (arg('--to') !== 'orca_session_id:${recipient}' || arg('--from') !== 'team_hub') mark('X');
   mark('S' + hits.length + new Set(hits).size + (body.includes('ordinary-only') ? 'P' : ''));
   const receipt = fs.readFileSync(__dirname + '/receipt', 'utf8');
@@ -166,12 +185,12 @@ if (args[0] === 'project' && args[1] === 'list') {
   const inventory = (agents, truncated = false) =>
     fs.writeFileSync(path.join(root, 'inventory'), JSON.stringify({ agents, truncated }));
   let onHost, count, onWorkspace, listings, onProjects;
-  const prompts=[];
+  const prompts=[], notices=[];
   const orca = {
     host: {
       has: key => (key==='notifications.show' && unbound) || ['workspace.list', 'agents.list'].includes(key) || (key==='project.list' && Boolean(onProjects)),
       async call(key, options) {
-        if (key === 'notifications.show') { if(options.title.includes('需绑定主会话')) prompts.push(options); return; }
+        if (key === 'notifications.show') { notices.push(options); if(options.title.includes('需绑定主会话')) prompts.push(options); return; }
         if (key === 'project.list') return onProjects();
         if (key === 'workspace.list') {
           listings++;
@@ -193,12 +212,13 @@ if (args[0] === 'project' && args[1] === 'list') {
     assert.equal(result.notification.target_role, role);
     if (merged && targetRole === 'lead') assert.equal(result.notification.rerouted_from, 'lead');
   };
-  for (let i = 1; i <= 5; i++) await send('result-' + i);
+  const initialCount = discover ? discover.count : 5;
+  for (let i = 1; i <= initialCount; i++) await send('result-' + i);
   const open = async () => (await getProjectDbById(projectId)).db;
   let db = await open();
   const queued = () => listQueuedDeliveries(db, role);
   const rows = queued();
-  assert.equal(rows.length, 5);
+  assert.equal(rows.length, initialCount);
   assert.ok(rows.every(r => r.target_session_id === (addressed ? id : null)));
   const replay = (changes = {}) => runImmediateTransaction(db, tx => {
     for (const r of rows) enqueuePendingDelivery(tx, {
@@ -207,7 +227,7 @@ if (args[0] === 'project' && args[1] === 'list') {
     });
   });
   const poll = async ({ fields = monitoring, agents = [detail(fields)], state = fields.state,
-    host, workspaces, projects, receipt = 'ok' } = {}) => {
+    host, workspaces, projects, receipt = 'ok', concurrent = false } = {}) => {
     onProjects = projects;
     count = listings = 0;
     onWorkspace = workspaces;
@@ -215,7 +235,8 @@ if (args[0] === 'project' && args[1] === 'list') {
     fs.writeFileSync(trace, '');
     fs.writeFileSync(path.join(root, 'receipt'), receipt);
     onHost = host || (() => [{ sessionId: backup ? 'second' : 'native', state, stateStartedAt: Date.now() }]);
-    await tick();
+    if (concurrent) await Promise.all([tick(),tick(),tick()]);
+    else await tick();
     return fs.readFileSync(trace, 'utf8');
   };
   function verify(pending, delivered = 0, events = 0) {
@@ -239,7 +260,7 @@ if (args[0] === 'project' && args[1] === 'list') {
     assert.ok(queued().every(r => r.attempts === 0 && !r.last_error), label);
     return result;
   };
-  return { hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
+  return { projectId, tick, orca, notices, get db(){ return db; }, hold, verify, queued, poll, replay, send, change, bind, detail, inventory, records, trees, row, workspace,
     repo, alias, main, projectRow, write, register, link, aliasOnly, workspaceCalls:()=>listings,
     durable,setup,prompts,tree,chatBinding:()=>db.prepare('SELECT orca_chat_session_id FROM member_profiles WHERE role=?').get(role).orca_chat_session_id,
     binding: () => db.prepare('SELECT orca_workspace_id FROM member_profiles WHERE role=?').get(role).orca_workspace_id,
@@ -1118,3 +1139,362 @@ for (const mode of ['lead','merged']) {
     assert.equal(await f.poll(polls),'');
   });
 }
+
+async function pmFixture(t, {mode='ordinary', existing=false, count=0, preset=true, single=false}={}) {
+  const f = await fixture(t,mode,single?'single':true,preset,false,{existing,count});
+  const {projects} = modernOwner(f,!single,'project');
+  f.read = (options={})=>f.poll({fields:done,projects,...options});
+  f.openTab = (id='original',tab='tab')=>f.records.prepare('INSERT INTO agent_session_tabs VALUES (?,?)').run(id,tab);
+  f.profile = ()=>f.db.prepare("SELECT * FROM member_profiles WHERE role='pm'").get();
+  f.audits = ()=>f.db.prepare("SELECT * FROM events WHERE actor_role='system' AND actor_source='pm_auto_bind'").all();
+  return f;
+}
+
+for(const mode of ['ordinary','merged']) for(const existing of [false,true]) for(const pending of [true,false]) {
+  const label=['PM discovery',mode,existing?'existing':'new',pending?'queue':'empty'].join(' ');
+  test(label, async t=>{
+    const f=await pmFixture(t,{mode,existing,count:pending?6:0,single:existing});
+    const idleStart=performance.now();
+    const noTab=await f.read({agents:[],host:()=>[]});
+    if (!pending) {
+      for(let i=1;i<8;i++){
+        assert.equal(await f.read({agents:[],host:()=>[]}), '');
+        assert.equal(f.workspaceCalls(),0);
+      }
+      t.diagnostic(JSON.stringify({labelIdle:label,emptyTicks:8,host:0,cli:0,ms:Math.round(performance.now()-idleStart)}));
+    }
+    assert.equal(f.chatBinding(),null);
+    f.verify(pending?6:0);
+    if(pending) {
+      assert.ok(f.queued().every(row=>!row.attempts && row.last_error?.startsWith('governance_session_unbound')));
+      await f.send('result-7');
+      await f.send('result-8');
+    }
+    const original=f.profile();
+    assert.equal(original.orca_workspace_id,f.workspace.id);
+    f.openTab();
+    const start=performance.now(),calls=await f.read();
+    observation(t,f,label,calls,start);
+    t.diagnostic(JSON.stringify({noTab,bound:!!f.chatBinding(),audit:f.audits().length,
+      unbound:f.queued().filter(r=>r.last_error?.startsWith('governance_session_unbound')).length}));
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.equal(f.audits()[0].event_type,'PRIMARY_SESSION_BOUND');
+    assert.equal(f.binding(),f.workspace.id);
+    for(const field of ['preferred_agent','preferred_model','preferred_effort','preferred_surface','manual_only','notes']) {
+      assert.equal(f.profile()[field],original[field]);
+    }
+    assert.doesNotMatch(calls,/X/);
+    assert.deepEqual(calls.match(/S\d\dP?R/g)||[],pending?['S88R']:[]);
+    f.verify(0,pending?8:0,pending?1:0);
+    f.replay();
+    await f.reopen();
+    f.change({provider:'other',options:{model:'changed'}});
+    assert.equal(await f.read(),'');
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    f.verify(0,pending?8:0,pending?1:0);
+  });
+}
+
+test('PM discovery counts every open tab, ignores closed history and never guesses the latest',async t=>{
+  const f=await pmFixture(t,{count:6});
+  for(let i=0;i<48;i++) {
+    const record=JSON.stringify({provider:'codex',location:{workspaceId:f.row.id},updatedAt:Date.now()+i});
+    f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('past-'+i,record,'prior-'+i);
+  }
+  const start=performance.now();
+  for(let n=0;n<8;n++) {
+    assert.equal(await f.read({agents:[],host:()=>[]}), '');
+    assert.equal(f.workspaceCalls(),0);
+  }
+  t.diagnostic(JSON.stringify({idleTicks:8,host:0,cli:0,ms:Math.round(performance.now()-start)}));
+  assert.equal(f.chatBinding(),null);
+  f.openTab();
+  f.openTab('past-0','second');
+  for(let n=0;n<3;n++) assert.equal(await f.read(),'');
+  f.verify(6);
+  assert.equal(f.chatBinding(),null);
+  assert.equal(f.notices.filter(n=>n.body.includes('手动选择')).length,1);
+  assert.equal(f.audits().length,0);
+  f.records.prepare("DELETE FROM agent_session_tabs WHERE tab_id='second'").run();
+  assert.match(await f.read({concurrent:true}),/S66R$/);
+  f.verify(0,6,1);
+  assert.equal(f.audits().length,1);
+  assert.equal(f.chatBinding(),'original');
+  assert.equal(f.records.prepare('SELECT COUNT(*) n FROM agent_session_records').get().n,49);
+  f.openTab('past-0','second');
+  assert.equal(await f.read(),'');
+  assert.equal(f.chatBinding(),'original');
+  assert.equal(f.audits().length,1);
+});
+
+test('PM discovery does not displace a manual choice, including a concurrent picker',async t=>{
+  const f=await pmFixture(t);
+  f.openTab();
+  const picked=()=>bindPrimaryChatSession({projectId:f.projectId,role:'pm',sessionId:'chosen'});
+  await f.read({async host(n){
+    if(n===2) await picked();
+    return [{sessionId:'native',state:'done'}];
+  }});
+  assert.equal(f.chatBinding(),'chosen');
+  await f.reopen();
+  assert.equal(await f.read(),'');
+  assert.equal(f.audits().length,0);
+  assert.equal(f.chatBinding(),'chosen');
+});
+
+test('PM discovery binds an empty workspace only with the full setup and preserves user choices',async t=>{
+  const f=await pmFixture(t,{preset:false});
+  const prefs={preferredAgent:'claude',preferredModel:'chosen',preferredEffort:'high',notes:'keep'};
+  await updateMemberProfile({projectId:f.projectId,role:'pm',...prefs});
+  const before=f.profile();
+  assert.equal(f.binding(),null);
+  f.openTab();
+  const calls=await f.read({concurrent:true});
+  assert.equal(calls,'WTPAHL'+'WTPAHL');
+  assert.equal(f.chatBinding(),'original');
+  assert.equal(f.binding(),f.workspace.id);
+  assert.equal(f.audits().length,1);
+  assert.equal(f.profile().session_bound_agent,'codex');
+  for (const key of ['preferred_agent','preferred_model','preferred_effort','notes'])assert.equal(f.profile()[key],before[key]);
+  await bindPrimaryChatSession({projectId:f.projectId,role:'pm',sessionId:'user-choice'});
+  await f.read();
+  assert.equal(f.chatBinding(),'user-choice');
+  assert.equal(f.audits().length,1);
+});
+
+for(const mode of ['merged','ordinary']) {
+  test('PM discovery holds busy, waiting, blocked and switching recipients: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    for(const state of ['working','waiting','blocked']) {
+      const calls=await f.read({fields:{state}});
+      assert.doesNotMatch(calls,/[SX]/);
+      assert.equal(f.chatBinding(),'original');
+      f.verify(6);
+    }
+    f.change({stagedTargetSelection:{agent:'next'}});
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    f.change();
+    assert.doesNotMatch(await f.read({host(n){
+      if(n===2) f.inventory([f.detail({state:'waiting'})]);
+      return [{sessionId:'native',state:'done'}];
+    }}),/[SX]/);
+    f.verify(6);
+    assert.ok(f.queued().every(r=>!r.attempts));
+    const monitored=await f.read({fields:monitoring});
+    if(mode==='merged')assert.match(monitored,/S66R$/);
+    else {
+      assert.doesNotMatch(monitored,/[SX]/);
+      f.verify(6);
+      assert.match(await f.read(),/S66R$/);
+    }
+    assert.equal(f.audits().length,1);
+    f.verify(0,6,1);
+    assert.equal(await f.read(),'');
+  });
+
+  test('PM discovery isolates unknown receipts and other addresses: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    assert.match(await f.read({receipt:'unknown'}),/S66$/);
+    f.replay();
+    await f.reopen();
+    assert.equal(await f.read(),'');
+    assert.ok(f.queued().every(r=>r.attempts===1 && r.last_error==='receipt_unknown'));
+    f.replay({targetSessionId:'foreign'});
+    await f.send('result-7');
+    const calls=await f.read();
+    assert.deepEqual(calls.match(/S\d\dR|X/g),['S11R']);
+    f.verify(12,1,1);
+    assert.equal(f.queued().filter(r=>r.target_session_id==='foreign' && !r.attempts).length,6);
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    assert.equal(f.audits().length,1);
+  });
+}
+
+test('PM discovery rejects incomplete evidence on either observation and retries without a polling storm',async t=>{
+  const f=await pmFixture(t,{count:6});
+  f.openTab();
+  const real=Date.now;
+  let elapsed=0;
+  const live={sessionId:'native',state:'done'};
+  const second=fn=>({host(n){ if(n===2) fn(); return [live]; }});
+  const masked=(data)=>({host:n=>n===1?[live]:data});
+  const bad=[
+    {workspaces:()=>({workspaces:[f.workspace],truncated:true})},
+    {workspaces:n=>({workspaces:[f.workspace],totalCount:n})},
+    {workspaces:()=>({workspaces:[{...f.workspace,id:'wrong'}]})},
+    {workspaces:()=>({workspaces:[{...f.workspace,hostId:'remote'}]})},
+    {workspaces:()=>({workspaces:[{...f.workspace,executionHostId:'remote'}]})},
+    {workspaces:()=>({workspaces:[{...f.workspace,isArchived:true}]})},
+    {workspaces:()=>({workspaces:[{...f.workspace,identity:{key:'different'}}]})},
+    {workspaces:()=>({workspaces:[{...f.workspace,projectId:'elsewhere'}]})},
+    {projects:()=>({projects:[f.projectRow],truncated:true})},
+    {host:()=>{throw Error('missing host');}},
+    masked({agents:[live],truncated:true}), masked({agents:[live],totalCount:2}),
+    masked([{...live,sessionId:'not-this-chat'}]),masked([{...live,kind:'terminal'}]),
+    masked([{...live,hostId:'remote'}]),masked([{...live,worktreeId:'repo::/other'}]),
+    masked([{...live,sessionId:undefined}]),masked([live,live]),
+    masked({agents:[live],hasMore:true}), masked([{...live,repoId:'foreign'}]),
+    {agents:[f.detail(done),f.detail({...done,kind:'terminal'})]},
+    {agents:[]},{agents:null},
+    ...[{hostId:'remote'},{kind:'terminal'},{kind:'structured'},{orcaSessionId:''},
+      {orcaSessionId:'native'},{agent:'another'},{worktreeId:'repo::/wrong'},{state:'waiting'}]
+      .map(change=>({agents:[f.detail({...done,...change})]})),
+    second(()=>f.inventory([f.detail(done)],true)),
+    second(()=>f.inventory([f.detail(done),f.detail({...done,orcaSessionId:'another'})])),
+    second(()=>f.inventory([f.detail({...done,paneKey:'next'})])),
+    second(()=>f.change({stagedTargetSelection:{agent:'claude'}})),
+    second(()=>f.link('missing')),
+    second(()=>f.openTab('original','other-tab')),
+    second(()=>{elapsed+=2600;}),
+  ];
+  try {
+    Date.now=()=>real()+elapsed;
+    for(const [i,options] of bad.entries()){
+      elapsed+=16000;
+      const {projects}=modernOwner(f,true,'project');
+      f.change();
+      f.records.prepare("DELETE FROM agent_session_tabs WHERE tab_id='other-tab'").run();
+      const calls=await f.read({projects,...options});
+      assert.doesNotMatch(calls,/[SX]/,String(i));
+      assert.equal(f.chatBinding(),null,String(i));
+      f.verify(6);
+      assert.ok(f.queued().every(row=>!row.attempts));
+      assert.equal(f.audits().length,0);
+    }
+    for(let i=0;i<4;i++){
+      elapsed+=2500;
+      assert.equal(await f.read(),'');
+      assert.equal(f.workspaceCalls(),0);
+    }
+    elapsed+=16000;
+    const start=performance.now(), calls=await f.read();
+    observation(t,f,'PM recovered after '+bad.length+' refusals',calls,start);
+    assert.match(calls,/S66R$/);
+    assert.equal(f.chatBinding(),'original');
+    f.verify(0,6,1);
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(),'');
+  } finally { Date.now=real; }
+});
+
+test('PM discovery ignores incompatible profiles and a staged or foreign local record',async t=>{
+  const f=await pmFixture(t);
+  const profile=changes=>updateMemberProfile({projectId:f.projectId,role:'pm',...changes});
+  f.openTab();
+  for(const [off,on] of [
+    [{enabled:false},{enabled:true}], [{manualOnly:true},{manualOnly:false}],
+    [{preferredSurface:'terminal'},{preferredSurface:'chat'}], [{chatChannel:'web_ego'},{chatChannel:'orca'}],
+  ]){
+    await profile(off);
+    assert.equal(await f.read(),'');
+    assert.equal(f.workspaceCalls(),0);
+    assert.equal(f.chatBinding(),null);
+    await profile(on);
+  }
+  for(const fields of [{stagedTargetSelection:{agent:'codex'}},{hostId:'remote'},
+    {location:{workspaceId:'other::'+f.tree('general_dev')}},{kind:'terminal'}]){
+    f.change(fields);
+    assert.equal(await f.read(),'');
+    assert.equal(f.chatBinding(),null);
+  }
+  f.change();
+  const marker=path.join(f.tree('pm'),'.agent-role');
+  const original=fs.readFileSync(marker);
+  fs.writeFileSync(marker,'lead');
+  assert.equal(await f.read(),'');
+  assert.equal(f.chatBinding(),null);
+  fs.writeFileSync(marker,original);
+  assert.equal(f.audits().length,0);
+});
+
+for(const change of ['worktree','registration','role','manual','governance','workspace','chat','audit']) {
+  test('PM discovery rechecks before commit: '+change,async t=>{
+    const f=await pmFixture(t,{count:change==='manual'?0:6});
+    f.openTab();
+    const marker=path.join(f.tree('pm'),'.agent-role');
+    let last=false;
+    const profile=(role,options)=>updateMemberProfile({projectId:f.projectId,role,...options});
+    if(change==='audit') f.db.exec(`CREATE TRIGGER refuse_audit BEFORE INSERT ON events
+      WHEN NEW.actor_source='pm_auto_bind' BEGIN SELECT RAISE(ABORT,'unavailable'); END;`);
+    const calls=await f.read({async host(n){
+      if(n===2){
+        last=true;
+        if(change==='worktree') fs.writeFileSync(marker,'other');
+        if(change==='registration') f.link('unavailable');
+        if(change==='role') await profile('pm',{enabled:false});
+        if(change==='manual') await profile('pm',{manualOnly:true});
+        if(change==='governance') await profile('lead',{enabled:false});
+        if(change==='workspace') await profile('pm',{orcaWorkspaceId:'identity:wt2:local:replacement'});
+        if(change==='chat') f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='original'").run();
+      }
+      return [{sessionId:'native',state:'done'}];
+    }});
+    assert.ok(last);
+    assert.doesNotMatch(calls,/[SX]/);
+    assert.equal(f.audits().length,0);
+    assert.equal(f.chatBinding(),null);
+    f.verify(change==='manual'?0:6);
+    assert.ok(f.queued().every(r=>!r.attempts));
+  });
+}
+
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery with unrelated folders and unknown open tabs: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    const add=(id,location)=>{
+      const data=JSON.stringify({provider:'codex',location});
+      f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(id,data,'handle-'+id);
+      f.openTab(id,'pane-'+id);
+    };
+    f.openTab();
+    for(let i=0;i<74;i++) add('elsewhere-'+i,{kind:'git-worktree',workspaceId:'repo::'+f.tree('pm')+'-other-'+i});
+    for(let i=0;i<3;i++) add('folder-'+i,{kind:'folder',workspaceId:'folder:unrelated-'+i});
+    add('unknown',{workspaceId:'unresolved'});
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    assert.equal(f.chatBinding(),null);
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='unknown'").run();
+    add('ambiguous',{workspaceId:'different::'+f.tree('pm')});
+    assert.doesNotMatch(await f.read(),/[SX]/);
+    assert.equal(f.chatBinding(),null);
+    f.records.prepare("DELETE FROM agent_session_tabs WHERE session_id='ambiguous'").run();
+    const start=performance.now();
+    const calls=await f.read({agents:[f.detail(done),f.detail({ ...done,orcaSessionId:'folder-1',worktreeId:'folder:unrelated-1' })]});
+    observation(t,f,'PM mixed tabs '+mode,calls,start);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    assert.match(calls,/S66R$/);
+    f.verify(0,6,1);
+    assert.equal(await f.read(),'');
+    assert.equal(f.records.prepare('SELECT COUNT(*) n FROM agent_session_tabs').get().n,78);
+  });
+}
+
+test('PM discovery at worker startup does not need a queued event and keeps the explicit picker',async t=>{
+  const f=await pmFixture(t);
+  const handlers=new Map();
+  const plugin={...f.orca,events:{on(){}},commands:{register(){}},
+    panels:{post(){},handle(name,fn){handlers.set(name,fn);}}};
+  const cold=await import('../src/plugin/worker.js?pm-cold');
+  await f.read();
+  f.openTab();
+  try {
+    await cold.default(plugin);
+    assert.equal(f.chatBinding(),'original');
+    assert.equal(f.audits().length,1);
+    const pick=handlers.get('team-hub.bindPrimarySession');
+    const request={role:'pm',projectId:f.projectId};
+    await assert.rejects(pick(request),/选择主会话/);
+    const other=JSON.stringify({provider:'codex',location:{workspaceId:f.row.id}});
+    f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run('chosen',other,'handle');
+    f.openTab('chosen','second');
+    await pick({...request,sessionId:'chosen'});
+    await f.tick();
+    assert.equal(f.chatBinding(),'chosen');
+    assert.equal(f.audits().length,1);
+    f.verify(0);
+  } finally { await cold.deactivate(); }
+});

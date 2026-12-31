@@ -611,15 +611,18 @@ export function normalizeLiveChats(agents) {
   return [...byId.values()];
 }
 
-export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery = false } = {}) {
+export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery = false, localOnly = false } = {}) {
   const orcaBin = findOrcaBin();
   try {
-    const { stdout } = await execFileAsync(orcaBin, ['agent', 'list', '--json'], {
+    const args = localOnly ? ['agent','list','--environment','local','--json'] : ['agent','list','--json'];
+    const { stdout } = await execFileAsync(orcaBin, args, {
       timeout: 8000,
       env: buildCleanOrchestrationEnv(env),
     });
     const parsed = JSON.parse(stdout.trim());
     const agents = parsed?.result?.agents;
+    if (localOnly && (parsed?.ok !== true || parsed.error || parsed.truncated ||
+        parsed.result?.hasMore || parsed.result?.nextCursor)) return null;
     // The panel wants one row per chat. Delivery must see conflicting panes
     // and distinguish a failed read from a successful empty inventory.
     if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) && completeLocalInventory(parsed.result, agents) ? agents : null;

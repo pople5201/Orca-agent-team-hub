@@ -1473,6 +1473,7 @@
             const isGov = Boolean(m.is_governance_role || m.role === 'lead' || m.role === 'pm');
             const isWebEgo = m.chat_channel === 'web_ego';
             const multi = m.role === 'lead';
+            const discoverPm = m.role === 'pm' && m.enabled && !m.manual_only && m.preferred_surface === 'chat' && !isWebEgo;
             const webCount = Number(m.web_pending_count || 0);
             const retro = ui.board.retro;
             const anomaly = !isWebEgo && m.runtime_anomaly && m.runtime_anomaly.has_error ? m.runtime_anomaly : null;
@@ -1524,7 +1525,7 @@
                       ? '<span style="color:var(--th-warn)"><strong>待同步绑定</strong> · 左侧已打开 ' + esc(openTabs.length) + ' 个对话</span>'
                       : trulyClosedNoOpenTab
                         ? '<span class="muted">上次对话 <strong class="mono">#' + esc(pInfo.short_id) + '</strong> 左侧已关（记录保留）</span>'
-                        : '<span class="muted">主会话: <strong>未绑定</strong>' + (isGov ? '（打开对话后点绑定）' : '（首次派单时建立）') + '</span>') +
+                        : '<span class="muted">主会话: <strong>未绑定</strong>' + (discoverPm ? '（手动打开一个对话，核实后自动绑定。多条请手动选择）' : isGov ? '（打开对话后点绑定）' : '（首次派单时建立）') + '</span>') +
                   '<div class="row" style="gap:4px">' +
                     ctxPillHtml +
                     (queuedCount > 0
@@ -1605,7 +1606,10 @@
                   '</div>'
                 : '') +
               (m.needs_human_session_bind
-                ? '<div class="inline-alert">🔒 <strong>已阻止自动新开</strong>：队列暂存 ' + esc(queuedCount) + ' 条消息等待承接，请先绑定左侧对话或手动打开新对话。</div>'
+                ? '<div class="inline-alert">🔒 <strong>已阻止自动新开</strong>：队列暂存 ' + esc(queuedCount) + ' 条消息等待承接。' +
+                  (discoverPm
+                    ? '请手动打开总控对话。若有多条或无法自动核实，请选择主会话。'
+                    : '请先绑定左侧对话或手动打开新对话。') + '</div>'
                 : '') +
               (pending
                 ? '<div class="inline-alert warn">待切换至 <strong>' + esc([pending.agent, pending.model, pending.effort].filter(Boolean).join(' · ')) +

@@ -198,6 +198,37 @@ export function lookupOrcaSessionByIdOrNativeId(
   });
 }
 
+// Discovery must see every open tab, including duplicate panes and tabs that
+// have not finished attaching. The history picker is intentionally paginated.
+export function openOrcaChatTabs(env = process.env) {
+  return withReadOnlyOrcaSessionDb(getOrcaAgentSessionDbPath(env), db => {
+    const rows = db.prepare(`SELECT t.session_id, t.tab_id, r.record_json, r.adopted_native_id,
+        j.last_activity_at FROM agent_session_tabs t
+        LEFT JOIN agent_session_records r ON r.session_id=t.session_id
+        LEFT JOIN journal_chat_state j ON j.session_id=t.session_id`).all();
+    return rows.map(row => {
+      const data = JSON.parse(row.record_json);
+      const record = hydrateOrcaSessionRow(row);
+      // A folder has no Git path. Keep its IDs for collision checks, but
+      // never let an unrelated, well-formed folder hide a Git conversation.
+      const location = data?.location;
+      const folder = /^folder:[^\s]/.test(record.workspace_id) && !record.workspace_id.includes('::') &&
+        (!location.kind || location.kind === 'folder') && !location.worktreeId;
+      if (!record.tab_open || !record.session_id || record.session_id !== canonicalChatId(record.session_id) ||
+          (!folder && (!record.workspace_path || !path.isAbsolute(record.workspace_path)))) {
+        throw new Error('Incomplete tab');
+      }
+      const local = [data.hostId, data.location?.hostId, data.location?.executionHostId]
+        .every(id => id == null || id === 'local');
+      const native = (!data.kind || ['chat','structured'].includes(data.kind)) &&
+        (!location.kind || ['git-worktree','worktree','git'].includes(location.kind));
+      return { ...record, physical: folder ? null : canonSafe(record.workspace_path),
+        local, native, switching: Boolean(data.stagedTargetSelection),
+        journal_activity_ms: Number(row.last_activity_at || 0) };
+    });
+  });
+}
+
 /**
  * Batch lookup of Orca session records in one single read-only DB open (fast for board snapshots).
  */
