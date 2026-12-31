@@ -1446,13 +1446,13 @@ for (const mode of ['ordinary','merged']) {
   test('PM discovery with unrelated folders and unknown open tabs: '+mode,async t=>{
     const f=await pmFixture(t,{mode,count:6});
     const add=(id,location)=>{
-      const data=JSON.stringify({provider:'codex',location});
+      const data=JSON.stringify({sessionId:id,provider:'codex',location});
       f.records.prepare('INSERT INTO agent_session_records VALUES (?,?,?)').run(id,data,'handle-'+id);
       f.openTab(id,'pane-'+id);
     };
     f.openTab();
-    for(let i=0;i<74;i++) add('elsewhere-'+i,{kind:'git-worktree',workspaceId:'repo::'+f.tree('pm')+'-other-'+i});
-    for(let i=0;i<3;i++) add('folder-'+i,{kind:'folder',workspaceId:'folder:unrelated-'+i});
+    for(let i=0;i<74;i++) add('elsewhere-'+i,{workspaceKind:'git-worktree',workspaceId:'repo::'+f.tree('pm')+'-other-'+i});
+    for(let i=0;i<3;i++) add('folder-'+i,{workspaceKind:'folder',workspaceId:'folder:unrelated-'+i});
     add('unknown',{workspaceId:'unresolved'});
     assert.doesNotMatch(await f.read(),/[SX]/);
     assert.equal(f.chatBinding(),null);
@@ -1554,5 +1554,66 @@ for (const mode of ['ordinary','merged']) for (const conflict of ['workspaceKind
     assert.match(await f.read(),/S11R$/);
     f.verify(0,9,2);
     assert.equal(f.audits().length,1);
+  });
+}
+
+test('PM discovery holds incomplete pages and duplicate native handles before binding',async t=>{
+  const f=await pmFixture(t,{count:6,preset:false});
+  for(let i=0;i<3;i++){
+    assert.equal(await f.read(),'');
+    assert.equal(f.workspaceCalls(),0);
+    f.verify(6);
+  }
+  const {projects}=modernOwner(f,true,'project');
+  f.openTab();
+  const real=Date.now;
+  let elapsed=0;
+  try {
+    Date.now=()=>real()+elapsed;
+    const cases=[
+      {workspaces:n=>({workspaces:[f.workspace],hasMore:n===2})},
+      {projects:()=>({...projects(),nextCursor:'page'})},
+      {agents:[f.detail(done),f.detail({...done,orcaSessionId:'other',sessionId:'native',worktreeId:'folder:other'})]},
+    ];
+    for (const options of cases) {
+      elapsed+=16000;
+      assert.doesNotMatch(await f.read(options),/[SX]/);
+      assert.equal(f.chatBinding(),null);
+      assert.equal(f.audits().length,0);
+      f.verify(6);
+    }
+    elapsed+=16000;
+    assert.match(await f.read(),/S66R$/);
+    f.verify(0,6,1);
+    assert.equal(f.audits().length,1);
+  } finally { Date.now=real; }
+});
+
+for (const mode of ['ordinary','merged']) {
+  test('PM discovery holds late contradictory agent metadata before delivery: '+mode,async t=>{
+    const f=await pmFixture(t,{mode,count:6});
+    f.openTab();
+    await f.read({fields:{state:'working'}});
+    assert.equal(f.chatBinding(),'original');
+    f.verify(6);
+    const idle={sessionId:'native',state:'done'};
+    const late=fn=>({host:n=>n===2?fn():[idle]});
+    for(const options of [
+      late(()=>[{...idle,workspaceKind:'folder'}]),
+      late(()=>[{...idle,kind:'web'}]),
+      late(()=>({agents:[idle],hasMore:true})),
+      late(()=>[{...idle,executionHostId:'remote'}]),
+      late(()=>[{...idle,stagedTargetSelection:{agent:'next'}}]),
+      late(()=>{ f.inventory([f.detail({...done,repoId:'other'})]); return [idle]; }),
+      late(()=>{ f.inventory([f.detail({...done,workspaceKind:'folder'})]); return [idle]; }),
+    ]){
+      assert.doesNotMatch(await f.read(options),/[SX]/);
+      f.verify(6);
+      assert.ok(f.queued().every(r=>!r.attempts));
+    }
+    assert.match(await f.read(),/S66R$/);
+    f.verify(0,6,1);
+    assert.equal(f.audits().length,1);
+    assert.equal(await f.read(),'');
   });
 }

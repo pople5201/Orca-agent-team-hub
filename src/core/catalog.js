@@ -425,7 +425,7 @@ function inventoryError() {
 
 // Remote hosts can be offline without invalidating complete local rows.
 export function completeLocalInventory(result, rows) {
-  if (!result || result.truncated || result.ok === false || result.error) return false;
+  if (!result || result.truncated || result.hasMore || result.nextCursor || result.ok === false || result.error) return false;
   if (rows && result.totalCount != null && result.totalCount !== rows.length) return false;
   const coverage = result.hostScope;
   if (coverage != null && (!Array.isArray(coverage.hostIds) || !coverage.hostIds.includes('local') ||
@@ -621,8 +621,7 @@ export async function listLiveOrcaAgentsViaCli({ env = process.env, forDelivery 
     });
     const parsed = JSON.parse(stdout.trim());
     const agents = parsed?.result?.agents;
-    if (localOnly && (parsed?.ok !== true || parsed.error || parsed.truncated ||
-        parsed.result?.hasMore || parsed.result?.nextCursor)) return null;
+    if (localOnly && (parsed?.ok !== true || !completeLocalInventory(parsed))) return null;
     // The panel wants one row per chat. Delivery must see conflicting panes
     // and distinguish a failed read from a successful empty inventory.
     if (forDelivery) return parsed?.ok !== false && Array.isArray(agents) && completeLocalInventory(parsed.result, agents) ? agents : null;

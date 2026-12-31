@@ -998,25 +998,40 @@ function pmRegistration(entry, member) {
   return root === registered.root && verifyRoleWorktree(root,registered.dir,'pm');
 }
 
+// A native handle can rule out uniqueness, never establish it by itself.
+function refersToPm(agent, record) {
+  const id = canonicalChatId(agent.sessionId);
+  return canonicalChatId(agent.orcaSessionId) === record.session_id || id === record.session_id ||
+    Boolean(record.adopted_native_id && id === record.adopted_native_id);
+}
+
+// Apply the same optional host fields both on discovery and after binding.
+// Older hosts can omit them, but an explicit mismatch must hold the queue.
+function pmAgentScope(a, binding) {
+  return (!a.kind || ['chat','structured'].includes(a.kind)) &&
+    (!a.workspaceKind || a.workspaceKind === 'git-worktree') &&
+    (!a.projectId || [binding.source.repoId,binding.source.projectId].includes(a.projectId)) &&
+    (!a.repoId || a.repoId === binding.source.repoId) &&
+    (!a.executionHostId || a.executionHostId === 'local') && !a.stagedTargetSelection;
+}
+
 // Verify a canonical Orca ID, never choose a provider handle or the most
 // recently active conversation. Busy tabs may bind; the drain still waits.
 async function pmObservation(orca, entry, member, tab) {
   const binding = await ownerWorkspace(orca,entry.projectId,member,null,true);
   if (!binding?.source || binding.worktreeId !== tab.workspace_id) return null;
   const host = await orca.host.call('agents.list',{workspaceId:binding.workspaceId});
-  if (!Array.isArray(host?.agents) || host.hasMore || host.nextCursor ||
-      !completeLocalInventory(host,host.agents)) return null;
+  if (!Array.isArray(host?.agents) || !completeLocalInventory(host,host.agents)) return null;
   const agents = host.agents.filter(a => a.kind !== 'terminal');
   const chats = await listLiveOrcaAgentsViaCli({forDelivery:true, localOnly:true});
   if (!chats) return null;
   const matches = a => {
     const wt = a.worktreeId;
-    return canonicalChatId(a.orcaSessionId) === tab.session_id ||
+    return refersToPm(a,tab) ||
       a.workspaceId === binding.workspaceId || wt === binding.worktreeId ||
       (typeof wt === 'string' && wt.includes('::') && canonPath(wt.slice(wt.indexOf('::')+2)) === member.worktree_path);
   };
-  const collision = a => a.kind === 'terminal' &&
-    [a.orcaSessionId,a.sessionId].some(id=>id && canonicalChatId(id) === tab.session_id);
+  const collision = a => a.kind === 'terminal' && refersToPm(a,tab);
   if (host.agents.some(collision) || chats.some(collision)) return null;
   const candidates = chats.filter(a => a.kind !== 'terminal' && matches(a));
   if (agents.length > 1 || candidates.length > 1) return {multiple:true};
@@ -1024,16 +1039,13 @@ async function pmObservation(orca, entry, member, tab) {
   const [live] = agents, [chat] = candidates;
   const sameId = a => (!a.orcaSessionId || canonicalChatId(a.orcaSessionId) === tab.session_id) &&
     (!a.sessionId || [tab.session_id,tab.adopted_native_id].includes(canonicalChatId(a.sessionId)));
-  const sameScope = a => (!a.hostId || a.hostId === 'local') &&
-    (!a.workspaceKind || a.workspaceKind === 'git-worktree') &&
-    (!a.projectId || [binding.source.repoId,binding.source.projectId].includes(a.projectId)) &&
-    (!a.repoId || a.repoId === binding.source.repoId) &&
-    (!a.executionHostId || a.executionHostId === 'local') && (!a.worktreeId || a.worktreeId === binding.worktreeId) &&
+  const sameScope = a => pmAgentScope(a,binding) && (!a.hostId || a.hostId === 'local') &&
+    (!a.worktreeId || a.worktreeId === binding.worktreeId) &&
     (!a.workspaceId || [binding.workspaceId,binding.worktreeId].includes(a.workspaceId)) &&
-    (!a.agent || a.agent === tab.provider) && !a.stagedTargetSelection;
+    (!a.agent || a.agent === tab.provider);
   if (chat.kind !== 'chat' || chat.hostId !== 'local' || chat.worktreeId !== binding.worktreeId ||
       canonicalChatId(chat.orcaSessionId) !== tab.session_id || chat.agent !== tab.provider ||
-      (!live.orcaSessionId && !live.sessionId) || (live.kind && !['chat','structured'].includes(live.kind)) ||
+      (!live.orcaSessionId && !live.sessionId) ||
       ![live,chat].every(a=>sameId(a) && sameScope(a)) ||
       !['done','idle','working','waiting','blocked'].includes(chat.state) || live.state !== chat.state ||
       !Number.isFinite(chat.updatedAt) || chat.updatedAt <= 0 || chat.updatedAt > Date.now() ||
@@ -1207,7 +1219,7 @@ export async function deliverCoalescedBundleForRole(
   const nativePm = role === 'pm' && db.prepare("SELECT * FROM member_profiles WHERE role='pm' AND chat_channel='orca'").get();
   const autoPm = nativePm && autoBoundPm(db,nativePm.orca_chat_session_id);
   const resolved = await resolveMemberOrcaWorkspaceId(orca, projectId, role, {
-    skipInventory: Boolean(nativePm?.orca_workspace_id && !nativePm.orca_chat_session_id),
+    skipInventory: Boolean(nativePm && !nativePm.orca_chat_session_id),
     allowBind: !reportRows.length && !(nativePm && (!nativePm.orca_chat_session_id || autoPm)),
   });
   const member = resolved.member;
@@ -1431,9 +1443,13 @@ export async function deliverCoalescedBundleForRole(
   // A fallback must prove the same things as the original recipient. Only
   // the exact original address is eligible for the monitoring exception.
   const allowMonitoring = checkOwner && address === boundSessionId;
-  const observe = (chats, live, record, binding) => ownerDeliveryEvidence({
-    member, id: boundSessionId, record, chats, live, ...binding, started, allowMonitoring,
-  });
+  const observe = (chats, live, record, binding) => {
+    if (autoPm && (!record || !binding.source || [...chats,...live.agents]
+        .some(a=>refersToPm(a,record) && !pmAgentScope(a,binding)))) return null;
+    return ownerDeliveryEvidence({
+      member, id: boundSessionId, record, chats, live, ...binding, started, allowMonitoring,
+    });
+  };
   const readBound = () => readOrcaChat(boundSessionId,{verifiedPm:autoPm})?.record;
   const original = verifyChat ? readBound() : null;
   const binding = verifyChat ? await ownerWorkspace(orca, projectId, member, resolved.workspaces, autoPm) : resolved;
