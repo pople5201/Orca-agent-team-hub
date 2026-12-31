@@ -20,7 +20,7 @@ const done = { state: 'done' };
 // Every assertion below uses the real event watcher, drain, CLI subprocess and
 // outbox. The mock records actual list and send calls, never marks a row itself.
 async function fixture(t, mode, dual = false, preset = true, backup = false, unbound = false) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'reports-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'reports-')));
   const repo = path.join(root, 'repo');
   const cli = path.join(root, 'mock.cjs');
   const trace = path.join(root, 'trace');
