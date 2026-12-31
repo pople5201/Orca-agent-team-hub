@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
+import { SCOPES, PANEL_GATED_SCOPES, FINDINGS, SPECIALISTS } from '../core/governance.js';
 import { closeAllDbs } from '../core/db.js';
 import { isMainThread } from 'node:worker_threads';
 import { runtimeStatus } from './recovery.js';
@@ -208,7 +208,7 @@ export const TOOLS = [
           description:'Stable ID for one low-risk result in this Epic and handoff. Retry the same request with this key, use comments for progress.' },
         delivery_kind: { type: 'string', enum: ['code','artifact'], description: 'Research, content and market teams default to artifact. Use code for software.' },
         decision_scope: { type:'string', enum:Object.keys(SCOPES),
-          description:'Only low-impact reversible work is routine. Declare consequential decisions for owner approval. ' + JSON.stringify(SCOPES) },
+          description:'Use routine for local reversible development, UI, simulation tests and research, including local payment or pricing modules, with no panel click. product/visual/architecture/global_rules/permissions advance after chat alignment without a panel gate. Only ' + PANEL_GATED_SCOPES.join(', ') + ' (real funds, production release/permissions, live price changes, irreversible deletion, model changes) require owner panel approval; explicit red-line titles such as production deployment, production/admin permission grants, refunds/transfers, live price changes or permanent deletion are escalated. ' + JSON.stringify(SCOPES) },
         origin_event_id: { type: 'integer', minimum: 1, description: 'Optional Lead handoff that originated this task.' },
         ...COMMON_AUTH_PROPS,
         epic_id: { type: 'string' },
@@ -535,7 +535,7 @@ async function dispatchTool(name, args, env = process.env) {
 
     case 'task_create':
       if (typeof args.decision_scope !== 'string' || !Object.hasOwn(SCOPES, args.decision_scope)) {
-        throw new TeamHubError('INVALID_INPUT','建单须明确 decision_scope。已授权、可撤回的小事选 routine，重大决定必须指定对应类别。');
+        throw new TeamHubError('INVALID_INPUT','建单须明确 decision_scope。本地可撤回开发、界面、模拟测试和调研选 routine，免面板；产品、视觉、架构、全局规则、权限对话对齐后直接推进；仅 ' + PANEL_GATED_SCOPES.join('、') + ' 须等业主在面板批准。');
       }
       return createTask({
         deliveryKind: args.delivery_kind,

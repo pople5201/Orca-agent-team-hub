@@ -31,8 +31,8 @@ import {
 } from './identity.js';
 import { completedHandoff, leadSource, originByEvent, reportAddress, webQueue } from './lead-routing.js';
 import {
-  DECLINE, PROPOSE, FINDINGS, SCOPES, SPECIALISTS, classifyScope, held, improvements,
-  isGate, projectChecklist, requestGate, reviewImprovement, settleGate,
+  DECLINE, PANEL_GATED_SCOPES, PROPOSE, FINDINGS, SCOPES, SPECIALISTS, classifyScope, held, improvements,
+  isGate, projectChecklist, requestGate, requiresPanelApproval, reviewImprovement, settleGate,
 } from './governance.js';
 import { collectRetro, finishRetro, readRetroEvidence, retroStatus } from './retro.js';
 import { roleGuide, RETRO_ROLE, defaultDelivery } from './playbooks.js';
@@ -1643,7 +1643,7 @@ export function buildBoardSnapshot(
       specialists: SPECIALISTS.map(role => ({role, label:getRoleMeta(role).label})),
       improvements: improvements(db), checklist: projectChecklist(db),
       ...(viewerRole === 'retro' ? {finding_codes:FINDINGS} : {}),
-      ...(['lead','pm'].includes(viewerRole) ? {decision_scopes:SCOPES} : {}),
+      ...(['lead','pm'].includes(viewerRole) ? {decision_scopes:SCOPES, panel_gated_scopes:PANEL_GATED_SCOPES} : {}),
     },
     role_guide: viewerRole ? roleGuide(viewerRole, { merged: governanceMode === 'merged_pm' }) : null,
     my_member_notes: myMemberNotes,
@@ -2333,10 +2333,11 @@ export async function createTask({
     if (workKey != null && (typeof workKey !== 'string' || !workKey.trim() || workKey.length > 128)) {
       throw new TeamHubError('INVALID_INPUT','work_key 须为 1 至 128 个字符。');
     }
-    if (scope === 'routine' && !cleanDeps.length && !rotateSession && !memberManual) {
+    const gated = requiresPanelApproval(scope);
+    if (!gated && !cleanDeps.length && !rotateSession && !memberManual) {
       const prior = priorWork(db, { epicId, originEventId, key:workKey?.trim(), role:normalizedAssignee,
         title:String(title).trim(), description:String(description).trim(), kind, files:cleanScope,
-        criteria:String(acceptanceCriteria||'').trim(), priority,maxRetries,reqShot,autoDispatch });
+        criteria:String(acceptanceCriteria||'').trim(), priority,maxRetries,reqShot,autoDispatch, scope });
       if (prior?.conflict) throw new TeamHubError('INVALID_INPUT','该结果已建单。请在原单补充进度，独立成果使用不同 work_key。');
       if (prior) return { ...hydrateSingleTask(db,prior.id), lease_token:null, reused:true };
     }
@@ -2372,8 +2373,8 @@ export async function createTask({
     );
 
     db.prepare('UPDATE tasks SET decision_scope=?, approval_state=?, on_demand=? WHERE id=?')
-      .run(scope,scope === 'routine' ? 'not_required' : 'pending',Number(onDemand),id);
-    if (scope !== 'routine') {
+      .run(scope, gated ? 'pending' : 'not_required', Number(onDemand), id);
+    if (gated) {
       const item = db.prepare('SELECT * FROM tasks WHERE id=?').get(id);
       createHumanDecision(db, requestGate(item, nowIso));
     }
@@ -3744,6 +3745,8 @@ export async function notifyRole({
 
   const warnings = notification.epic_id && isGovernanceRole(identity.role)
     ? checkEpic(entry.db, notification.epic_id, { report: cleanMsg,
+        // Tree inspection stays broader than panel approvals so architecture,
+        // global-rule and permission work keeps the same delivery checks.
         inspectTrees: notification.disposition === 'queued' || Boolean(entry.db.prepare(
           "SELECT 1 FROM tasks WHERE epic_id=? AND decision_scope!='routine' LIMIT 1"
         ).get(notification.epic_id)) }) : [];

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PANEL_GATED_SCOPES } from './governance.js';
 
 /**
  * Multi-project dynamic SQLite connection pool + unified driver adapter + atomic registry.
@@ -659,15 +660,25 @@ function initializeDatabase(db, projectMeta, nowIso) {
     ensureColumn('tasks', 'approval_state', "TEXT NOT NULL DEFAULT 'not_required' CHECK(approval_state IN ('not_required','pending','approved','declined'))");
     ensureColumn('tasks', 'on_demand', "INTEGER NOT NULL DEFAULT 0 CHECK(on_demand IN (0,1))");
     ensureColumn('retro_batches', 'findings_json', "TEXT NOT NULL DEFAULT '[]'");
-    // Keep approval scoped to one assignment even for old claim clients.
-    tx.exec(`CREATE TRIGGER IF NOT EXISTS guard_scoped_work BEFORE UPDATE ON tasks
-      WHEN OLD.decision_scope <> 'routine' AND (
+    // Schema 7: approval and the SQLite guard apply only to the five panel-gated
+    // red-line scopes. Rebuild the trigger for older databases without touching
+    // historical tasks, decisions or approval states.
+    const gatedScopes = PANEL_GATED_SCOPES.map((scope) => `'${scope}'`).join(', ');
+    const guardTrigger = `CREATE TRIGGER guard_scoped_work BEFORE UPDATE ON tasks
+      WHEN OLD.decision_scope IN (${gatedScopes}) AND (
         NEW.decision_scope <> OLD.decision_scope OR NEW.assignee_role <> OLD.assignee_role OR
         NEW.title <> OLD.title OR NEW.description <> OLD.description OR NEW.file_scope <> OLD.file_scope OR
         NEW.acceptance_criteria <> OLD.acceptance_criteria OR
         (NEW.status NOT IN ('PENDING','CANCELLED') AND NEW.approval_state <> 'approved'))
-      BEGIN SELECT RAISE(ABORT, 'Protected work requires owner approval for this exact scope'); END`);
-    tx.prepare("INSERT INTO meta(key,value,updated_at) VALUES('schema_version','6',?) ON CONFLICT(key) DO UPDATE SET value='6',updated_at=excluded.updated_at WHERE meta.value<>'6'").run(nowIso);
+      BEGIN SELECT RAISE(ABORT, 'Protected work requires owner approval for this exact scope'); END`;
+    const triggerRow = tx.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='guard_scoped_work'").get();
+    const schemaRow = tx.prepare("SELECT value FROM meta WHERE key='schema_version'").get();
+    const triggerCurrent = Boolean(triggerRow?.sql?.includes(`OLD.decision_scope IN (${gatedScopes})`));
+    if (schemaRow?.value !== '7' || !triggerCurrent) {
+      tx.exec('DROP TRIGGER IF EXISTS guard_scoped_work');
+      tx.exec(guardTrigger);
+    }
+    tx.prepare("INSERT INTO meta(key,value,updated_at) VALUES('schema_version','7',?) ON CONFLICT(key) DO UPDATE SET value='7',updated_at=excluded.updated_at WHERE meta.value<>'7'").run(nowIso);
     tx.exec(`CREATE INDEX IF NOT EXISTS idx_pending_target ON pending_deliveries(target_role, status, target_session_id, id)`);
     // No surprise retrospective flood for projects with years of history.
     tx.prepare(`INSERT OR IGNORE INTO meta (key,value,updated_at)

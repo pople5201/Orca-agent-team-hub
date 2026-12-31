@@ -1,3 +1,5 @@
+import { PANEL_GATED_SCOPES } from './governance.js';
+
 // A notification describes an action, not a second task. Old senders do not
 // supply a purpose. Only recognize clear status reports in the owner channel;
 // an unknown handoff, a question or an independent result stays actionable.
@@ -233,12 +235,14 @@ export function knownDecision(db, { question, context, epicId, role, sessionId, 
 // For older callers require a bounded, identical open deliverable. A title,
 // file, role or unscoped inquiry alone never establishes equivalence.
 export function priorWork(db, request) {
-  const { epicId, originEventId, key, files, criteria } = request;
+  const { epicId, originEventId, key, files, criteria, scope = 'routine' } = request;
   if (!key && !files.length && !criteria) return null;
+  const gatedMarks = PANEL_GATED_SCOPES.map(() => '?').join(',');
   const tasks = db.prepare(`SELECT t.*, e.payload_json FROM tasks t JOIN events e ON e.task_id=t.id
     WHERE e.event_type='TASK_CREATED' AND t.epic_id=? AND t.origin_event_id IS ?
-      AND t.decision_scope='routine' AND t.status!='CANCELLED'
-      AND NOT EXISTS (SELECT 1 FROM task_dependencies WHERE task_id=t.id)`).all(epicId,originEventId);
+      AND t.decision_scope=? AND t.decision_scope NOT IN (${gatedMarks}) AND t.status!='CANCELLED'
+      AND NOT EXISTS (SELECT 1 FROM task_dependencies WHERE task_id=t.id)`)
+    .all(epicId, originEventId, scope, ...PANEL_GATED_SCOPES);
   for (const t of tasks) {
     const payload = parse(t.payload_json);
     if (key ? key !== payload.work_key : payload.work_key || t.status === 'MERGED') continue;

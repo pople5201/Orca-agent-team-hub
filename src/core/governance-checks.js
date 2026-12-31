@@ -83,11 +83,16 @@ function isExecution(t) {
   const reviewOnly = /^(?:只读(?:审查|核查|复核|评审)|仅审|仅评审|read[ -]only)/i;
   if (!work && (reviewOnly.test(t.description) || title.some(isReview))) return false;
   if (t.delivery_kind === 'code') return true;
-  const protectedDelivery = t.approval_state === 'approved' && scopes(t.evidence?.artifact_refs).length > 0;
+  // Non-routine artifact work keeps delivery scrutiny even without a panel gate
+  // (product/visual/architecture/global_rules/permissions plus the five red lines).
+  const protectedDelivery = (t.approval_state === 'approved' ||
+    (t.decision_scope && t.decision_scope !== 'routine')) && scopes(t.evidence?.artifact_refs).length > 0;
   return protectedDelivery || work || ['writer','ui_design','visual_design'].includes(t.assignee_role);
 }
 
 function needsCrossReview(task) {
+  // Quality gate stays broader than panel approval: architecture, global rules,
+  // permissions and high-impact titles still need an independent current-version review.
   const sensitive = (task.decision_scope && task.decision_scope !== 'routine') || /高风险|高影响/.test(task.title);
   if (!sensitive && !task.cross_review_verdict) return false;
   return task.cross_review_verdict !== 'LGTM' || !task.cross_review_by ||

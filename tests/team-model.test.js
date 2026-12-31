@@ -10,7 +10,7 @@ import { addGitMemberToProject, bindPrimaryChatSession, ensureOnDemandMember, en
 import { arbitrateTask, claimTask, coalesceQueuedDeliveriesForRole, compactTeamStatusForMcp,
   createTask, enqueuePendingDelivery, getTeamStatus, listQueuedDeliveries, manageEpic, mergeTask,
   notifyRole, pruneObsoleteQueuedDeliveries, recordDecision, resolveHumanDecision, reviewTask, submitTask } from '../src/core/engine.js';
-import { APPROVE, DECLINE, PROPOSE, SCOPES, SPECIALISTS } from '../src/core/governance.js';
+import { APPROVE, DECLINE, PANEL_GATED_SCOPES, PROPOSE, SCOPES, SPECIALISTS, classifyScope, requiresPanelApproval } from '../src/core/governance.js';
 import { collectRetro } from '../src/core/retro.js';
 import { groupDeliveries, protectedLeads, recentLeads, reportAddress, selectLead, webAddress, webQueue } from '../src/core/lead-routing.js';
 import { webChatRound, selectBestMatchingWebTab } from '../src/core/ego-web-bridge.js';
@@ -709,7 +709,6 @@ for (const [title, description = 'check'] of [
     const task = await f.create(epicId, {
       assigneeRole:'general_dev', title, description, decisionScope:'global_rules', deliveryKind:'code', fileScope:['src/**'],
     });
-    approveFixtureTask(f, task.id);
     const dev = f.wt.general_dev;
     fs.mkdirSync(path.join(dev, 'src'));
     fs.writeFileSync(path.join(dev, 'src/home.js'), 'export const readOnly = true;\n');
@@ -857,7 +856,7 @@ test('delegation: a scoped owner quote applies to one Epic and leaves protected 
   fs.writeFileSync(path.join(f.wt.lead, 'draft.fig'), 'one');
   const warnings = async () => (await getTeamStatus(f.call('lead', { epicId }))).governance_warnings;
   assert.deepEqual(await warnings(), []);
-  const task = await f.create(epicId, { title:'制作视觉设计稿', decisionScope:'visual', fileScope:['**'] });
+  const task = await f.create(epicId, { title:'发布视觉设计稿到生产', decisionScope:'release', fileScope:['**'] });
   assert.equal(task.approval_state, 'pending');
   await assert.rejects(claimTask(f.call('pricing', { taskId:task.id })), { code:'APPROVAL_REQUIRED' });
   fs.writeFileSync(path.join(f.wt.lead, 'batch.yaml'), 'outside');
@@ -919,7 +918,7 @@ test('delegation: approved PM integration is quiet, extra changes need execution
 test('delegation: high-impact release needs current independent cross-review after every resubmission', async t => {
   const f = await fixture(t);
   const epicId = await f.epic('A');
-  const task = await f.create(epicId, { decisionScope:'global_rules', title:'实现规则', deliveryKind:'code' });
+  const task = await f.create(epicId, { decisionScope:'release', title:'实现发布规则', deliveryKind:'code' });
   const taskId = task.id;
   ownerChoice(f.db, f.db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+taskId).id, APPROVE);
   const send = sha => deliver(f, task, { branchName:'team/pricing', commitSha:sha });
@@ -968,40 +967,236 @@ test('delegation: all on-demand specialists reuse their profile and keep worker-
   }
 });
 
-test('routine research proceeds, all protected scopes wait for a positive owner choice', async t => {
+test('routine and chat-aligned scopes create ready tasks without panel cards', async t => {
   const f=await fixture(t);
   const {db,call,create,epic}=f;
   const a=await epic('A');
+  assert.deepEqual(PANEL_GATED_SCOPES, ['funds','release','pricing','irreversible','model']);
+  assert.equal(Object.keys(SCOPES).length, 11);
+  for (const scope of Object.keys(SCOPES)) assert.equal(requiresPanelApproval(scope), PANEL_GATED_SCOPES.includes(scope));
   await assert.rejects(rpc(f,'pm','task_create',{title:'No scope',epic_id:a,assignee_role:'pricing',description:'test'}),{code:'INVALID_INPUT'});
-  const ordinary=await create(a,{title:'调查定价和促销，只提交方案'});
-  assert.equal(ordinary.is_ready,true);
   await assert.rejects(create(a,{decisionScope:'unchecked'}),{code:'INVALID_INPUT'});
+  const exempt=['routine','product','visual','architecture','global_rules','permissions'];
+  const ids=[];
+  for(const decisionScope of exempt){
+    const title=decisionScope==='routine'?'本地支付回调模拟测试':'对话已对齐的 '+decisionScope+' 改动';
+    const {task}=await rpc(f,'pm','task_create',{assignee_role:'pricing',epic_id:a,decision_scope:decisionScope,
+      title,description:'local reversible change'});
+    assert.equal(task.decision_scope,decisionScope);
+    assert.equal(task.approval_state,'not_required');
+    assert.equal(task.is_ready,true);
+    ids.push(task.id);
+  }
+  for(const title of ['本地支付回调模拟测试','本地查款页面开发','定价模块本地实现','前端模拟退款页面','本地价格脚本模拟测试']){
+    const row=await create(a,{title,description:'local simulation only'});
+    assert.equal(row.decision_scope,'routine');
+    assert.equal(row.approval_state,'not_required');
+    assert.equal(row.is_ready,true);
+    ids.push(row.id);
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,0);
+  const {queues,team_policy}=await rpc(f,'pm','team_status',{});
+  assert.deepEqual(team_policy.panel_gated_scopes,['funds','release','pricing','irreversible','model']);
+  assert.deepEqual(Object.keys(team_policy.decision_scopes),Object.keys(SCOPES));
+  assert.ok(queues.autonomous_dispatchable.some(r=>ids.includes(r.id)));
+  for(const id of ids){
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM human_decisions WHERE source_key=?').get('task-gate:'+id).n,0);
+    assert.ok((await claimTask(call('pricing',{taskId:id}))).claimed);
+  }
+  const pm=await rpc(f,'pm','team_status',{});
+  assert.match(pm.role_guide,/routine/);
+  assert.match(pm.role_guide,/panel_gated_scopes/);
+  const lead=await rpc(f,'lead','team_status',{});
+  assert.match(lead.role_guide,/无需面板点按/);
+  assert.match(lead.role_guide,/强审批门禁照常/);
+});
+
+test('only five panel-gated scopes wait for one positive owner choice and stay SQLite-guarded', async t => {
+  const f=await fixture(t);
+  const {db,call,create,epic}=f;
+  const a=await epic('A');
   const gated=[];
-  for(const decision_scope of Object.keys(SCOPES).filter(k=>k!=='routine')){
-    const {task}=await rpc(f,'pm','task_create',{assignee_role:'pricing',epic_id:a,decision_scope,title:'owner decision',description:'review the action'});
+  for(const decision_scope of PANEL_GATED_SCOPES){
+    const {task}=await rpc(f,'pm','task_create',{assignee_role:'pricing',epic_id:a,decision_scope,
+      title:'owner decision '+decision_scope,description:'review the action',file_scope:['pay.js']});
+    assert.equal(task.decision_scope,decision_scope);
     assert.equal(task.approval_state,'pending');
     assert.equal(task.is_ready,false);
-    gated.push(task.id);
+    const cards=db.prepare('SELECT id,status,question FROM human_decisions WHERE source_key=?').all('task-gate:'+task.id);
+    assert.equal(cards.length,1);
+    assert.equal(cards[0].status,'PENDING');
+    assert.match(cards[0].question,/^是否同意/);
+    gated.push({id:task.id,card:cards[0].id});
   }
-  const row=await create(a,{title:'部署到生产环境'});
-  assert.equal(row.decision_scope,'release');
-  const {queues,team_policy}=await rpc(f,'pm','team_status',{});
-  assert.ok(queues.autonomous_dispatchable.every(r=>!gated.includes(r.id)));
-  assert.ok(team_policy.decision_scopes.funds);
-  const id=gated[0];
-  const vote=db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+id);
-  await assert.rejects(claimTask(call('pricing',{taskId:id})),{code:'APPROVAL_REQUIRED'});
-  await assert.rejects(notifyRole(call('pm',{taskId:id,targetRole:'pricing',message:'go'})),{code:'APPROVAL_REQUIRED'});
-  assert.throws(()=>ownerChoice(db,vote.id,'yes'),{code:'INVALID_INPUT'});
-  assert.throws(()=>db.prepare("UPDATE tasks SET status='IN_PROGRESS' WHERE id=?").run(id),/approval/);
-  ownerChoice(db,vote.id,APPROVE);
-  assert.throws(()=>ownerChoice(db,vote.id,APPROVE),{code:'INVALID_STATE'});
-  assert.ok((await claimTask(call('pricing',{taskId:id}))).claimed);
-  const second=db.prepare('SELECT id FROM human_decisions WHERE source_key=?').get('task-gate:'+gated[1]);
-  ownerChoice(db,second.id,DECLINE);
-  await assert.rejects(claimTask(call('pricing',{taskId:gated[1]})),{code:'APPROVAL_REQUIRED'});
-  await arbitrateTask(call('pm',{taskId:row.id,action:'cancel',reason:'changed plan'}));
-  assert.equal(db.prepare("SELECT status FROM human_decisions WHERE source_key=?").get('task-gate:'+row.id).status,'DISMISSED');
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM human_decisions WHERE source_key LIKE 'task-gate:%'").get().n,5);
+  const {queues}=await rpc(f,'pm','team_status',{});
+  assert.ok(queues.autonomous_dispatchable.every(r=>!gated.some(g=>g.id===r.id)));
+  const first=gated[0];
+  await assert.rejects(claimTask(call('pricing',{taskId:first.id})),{code:'APPROVAL_REQUIRED'});
+  await assert.rejects(notifyRole(call('pm',{taskId:first.id,targetRole:'pricing',message:'go'})),{code:'APPROVAL_REQUIRED'});
+  assert.throws(()=>ownerChoice(db,first.card,'yes'),{code:'INVALID_INPUT'});
+  assert.throws(()=>db.prepare("UPDATE tasks SET status='IN_PROGRESS' WHERE id=?").run(first.id),/approval/);
+  for(const mutation of [
+    "UPDATE tasks SET title='changed' WHERE id=?",
+    "UPDATE tasks SET assignee_role='fact_check' WHERE id=?",
+    "UPDATE tasks SET file_scope='[\"other.js\"]' WHERE id=?",
+  ]) assert.throws(()=>db.prepare(mutation).run(first.id),/approval/);
+  ownerChoice(db,first.card,APPROVE);
+  assert.throws(()=>ownerChoice(db,first.card,APPROVE),{code:'INVALID_STATE'});
+  assert.throws(()=>db.prepare("UPDATE tasks SET title='changed later' WHERE id=?").run(first.id),/approval/);
+  assert.ok((await claimTask(call('pricing',{taskId:first.id}))).claimed);
+  const second=gated[1];
+  ownerChoice(db,second.card,DECLINE);
+  await assert.rejects(claimTask(call('pricing',{taskId:second.id})),{code:'APPROVAL_REQUIRED'});
+  const third=gated[2];
+  await arbitrateTask(call('pm',{taskId:third.id,action:'cancel',reason:'changed plan'}));
+  assert.equal(db.prepare('SELECT status FROM human_decisions WHERE id=?').get(third.card).status,'DISMISSED');
+});
+
+test('schema 7 migration rebuilds the guard trigger and preserves historical v6 approvals', async t => {
+  const f=await fixture(t);
+  const {db,env,projectId,create,epic,call}=f;
+  const a=await epic('A');
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,'7');
+  const freshTrigger=db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='guard_scoped_work'").get().sql;
+  assert.match(freshTrigger,/OLD\.decision_scope IN \('funds', 'release', 'pricing', 'irreversible', 'model'\)/);
+  const pending=await create(a,{decisionScope:'permissions',title:'历史待批权限讨论',description:'old pending'});
+  const declined=await create(a,{decisionScope:'visual',title:'历史已拒绝视觉方向',description:'old declined'});
+  const approved=await create(a,{decisionScope:'architecture',title:'历史已批架构调整',description:'old approved'});
+  assert.ok([pending,declined,approved].every(task=>task.approval_state==='not_required'));
+  const legacyTrigger=`CREATE TRIGGER guard_scoped_work BEFORE UPDATE ON tasks
+    WHEN OLD.decision_scope <> 'routine' AND (
+      NEW.decision_scope <> OLD.decision_scope OR NEW.assignee_role <> OLD.assignee_role OR
+      NEW.title <> OLD.title OR NEW.description <> OLD.description OR NEW.file_scope <> OLD.file_scope OR
+      NEW.acceptance_criteria <> OLD.acceptance_criteria OR
+      (NEW.status NOT IN ('PENDING','CANCELLED') AND NEW.approval_state <> 'approved'))
+    BEGIN SELECT RAISE(ABORT, 'Protected work requires owner approval for this exact scope'); END`;
+  const now=new Date().toISOString();
+  runImmediateTransaction(db,tx=>{
+    tx.exec('DROP TRIGGER IF EXISTS guard_scoped_work');
+    tx.prepare("UPDATE tasks SET approval_state='pending', version=version+1, updated_at=? WHERE id=?").run(now,pending.id);
+    tx.prepare("UPDATE tasks SET approval_state='declined', version=version+1, updated_at=? WHERE id=?").run(now,declined.id);
+    tx.prepare("UPDATE tasks SET approval_state='approved', version=version+1, updated_at=? WHERE id=?").run(now,approved.id);
+    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
+      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'PENDING',NULL,?,NULL)`)
+      .run('HDEC-901',a,'task-gate:'+pending.id,'历史待批权限？',JSON.stringify([APPROVE,DECLINE]),'old pending',now);
+    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
+      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'ANSWERED',?,?,?)`)
+      .run('HDEC-902',a,'task-gate:'+declined.id,'历史视觉方向？',JSON.stringify([APPROVE,DECLINE]),'old declined',DECLINE,now,now);
+    tx.prepare(`INSERT INTO human_decisions(id,epic_id,role,source,source_key,question,options_json,context,status,chosen_option,created_at,resolved_at)
+      VALUES (?,?,'pm','mcp_explicit',?,?,?,?,'ANSWERED',?,?,?)`)
+      .run('HDEC-903',a,'task-gate:'+approved.id,'历史架构调整？',JSON.stringify([APPROVE,DECLINE]),'old approved',APPROVE,now,now);
+    tx.prepare("UPDATE meta SET value='6', updated_at=? WHERE key='schema_version'").run(now);
+    tx.exec(legacyTrigger);
+  });
+  const snapshot=d=>JSON.stringify({
+    tasks:d.prepare('SELECT id,decision_scope,approval_state,status,version,updated_at FROM tasks ORDER BY id').all(),
+    decisions:d.prepare('SELECT id,epic_id,source_key,question,status,chosen_option,resolved_at FROM human_decisions ORDER BY id').all(),
+    events:d.prepare('SELECT COUNT(*) n FROM events').get().n,
+    deliveries:d.prepare('SELECT COUNT(*) n FROM pending_deliveries').get().n,
+  });
+  const before=snapshot(db);
+  assert.throws(()=>db.prepare("UPDATE tasks SET status='IN_PROGRESS' WHERE id=?").run(pending.id),/approval/);
+  closeAllDbs();
+  const {db:reopened}=await getProjectDbById(projectId,{env});
+  assert.equal(reopened.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,'7');
+  const trigger=reopened.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='guard_scoped_work'").get().sql;
+  assert.match(trigger,/OLD\.decision_scope IN \('funds', 'release', 'pricing', 'irreversible', 'model'\)/);
+  assert.doesNotMatch(trigger,/OLD\.decision_scope <> 'routine'/);
+  assert.equal(snapshot(reopened),before);
+  closeAllDbs();
+  const {db:again}=await getProjectDbById(projectId,{env});
+  assert.equal(snapshot(again),before);
+  runImmediateTransaction(again,tx=>{
+    tx.prepare("UPDATE meta SET value='6' WHERE key='schema_version'").run();
+  });
+  closeAllDbs();
+  const {db:upgraded}=await getProjectDbById(projectId,{env});
+  assert.equal(upgraded.prepare("SELECT value FROM meta WHERE key='schema_version'").get().value,'7');
+  assert.equal(snapshot(upgraded),before);
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(pending.id).approval_state,'pending');
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(declined.id).approval_state,'declined');
+  assert.equal(upgraded.prepare('SELECT approval_state FROM tasks WHERE id=?').get(approved.id).approval_state,'approved');
+  assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,3);
+  await assert.rejects(claimTask(call('pricing',{taskId:pending.id})),{code:'APPROVAL_REQUIRED'});
+  await assert.rejects(claimTask(call('pricing',{taskId:declined.id})),{code:'APPROVAL_REQUIRED'});
+  await assert.rejects(notifyRole(call('pm',{taskId:pending.id,targetRole:'pricing',message:'go'})),{code:'APPROVAL_REQUIRED'});
+  assert.ok((await claimTask(call('pricing',{taskId:approved.id}))).claimed);
+  const freshNon=await create(a,{decisionScope:'permissions',title:'升级后权限对齐计划',description:'new local plan'});
+  assert.equal(freshNon.approval_state,'not_required');
+  assert.equal(freshNon.is_ready,true);
+  assert.ok((await claimTask(call('pricing',{taskId:freshNon.id}))).claimed);
+  const freshGated=await create(a,{decisionScope:'funds',title:'升级后真实打款',description:'new funds'});
+  assert.equal(freshGated.approval_state,'pending');
+  assert.equal(upgraded.prepare('SELECT COUNT(*) n FROM human_decisions WHERE source_key=?').get('task-gate:'+freshGated.id).n,1);
+  assert.throws(()=>upgraded.prepare("UPDATE tasks SET status='IN_PROGRESS' WHERE id=?").run(freshGated.id),/approval/);
+  await assert.rejects(claimTask(call('pricing',{taskId:freshGated.id})),{code:'APPROVAL_REQUIRED'});
+});
+
+test('MCP task_create schema and error state the narrowed panel policy', async t => {
+  const f=await fixture(t);
+  const list=await handleJsonRpcMessage({jsonrpc:'2.0',id:1,method:'tools/list'},f.env);
+  const tool=list.result.tools.find(item=>item.name==='task_create');
+  assert.match(tool.inputSchema.properties.decision_scope.description,/no panel click/);
+  assert.match(tool.inputSchema.properties.decision_scope.description,/funds, release, pricing, irreversible, model/);
+  const res=await handleJsonRpcMessage({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'task_create',arguments:{
+    worktree_path:f.wt.pm,epic_id:'EPIC-X',title:'x',description:'y',assignee_role:'pricing',
+  }}},f.env);
+  assert.equal(res.result.isError,true);
+  const payload=JSON.parse(res.result.content[0].text);
+  assert.match(payload.error.message,/仅 funds、release、pricing、irreversible、model 须等业主在面板批准/);
+});
+
+test('non-gated local work launches the on-demand specialist immediately without any panel card', async t => {
+  const f=await fixture(t,'core_team');
+  const {db,create,epic,tick,sent}=f;
+  const a=await epic('A');
+  await tick();
+  const task=await create(a,{assigneeRole:'pricing',decisionScope:'routine',title:'本地定价与查款脚本模拟实现',
+    description:'local only',deliveryKind:'code',fileScope:['src/pricing.js']});
+  assert.equal(task.decision_scope,'routine');
+  assert.equal(task.approval_state,'not_required');
+  assert.equal(task.is_ready,true);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM human_decisions').get().n,0);
+  await tick();
+  const profile=db.prepare("SELECT * FROM member_profiles WHERE role='pricing'").get();
+  assert.ok(profile);
+  assert.equal(profile.orca_chat_session_id,'R');
+  assert.equal(sent().filter(([target])=>target==='launch').length,1);
+});
+
+test('red-line titles escalate only non-gated scopes while local simulation titles stay routine', async t => {
+  const f=await fixture(t);
+  const {db,create,epic}=f;
+  const a=await epic('A');
+  assert.equal(classifyScope('routine','部署到生产环境'),'release');
+  assert.equal(classifyScope('routine','正式上线'),'release');
+  assert.equal(classifyScope('permissions','开通生产权限'),'release');
+  assert.equal(classifyScope('permissions','授予管理员权限'),'release');
+  assert.equal(classifyScope('routine','执行退款转账'),'funds');
+  assert.equal(classifyScope('routine','线上调价'),'pricing');
+  assert.equal(classifyScope('routine','永久删除旧订单'),'irreversible');
+  assert.equal(classifyScope('product','部署到生产'),'release');
+  assert.equal(classifyScope('routine','本地模拟支付回调与查款页面开发'),'routine');
+  assert.equal(classifyScope('permissions','讨论团队权限调整'),'permissions');
+  assert.equal(classifyScope('global_rules','更新本地协作规则文档'),'global_rules');
+  for(const [title,expected] of [
+    ['部署到生产环境','release'],['开通生产权限','release'],['授予管理员权限','release'],
+    ['执行退款转账','funds'],['线上调价','pricing'],['永久删除旧订单','irreversible'],
+  ]){
+    const row=await create(a,{title,description:'explicit action'});
+    assert.equal(row.decision_scope,expected,title);
+    assert.equal(row.approval_state,'pending',title);
+    assert.equal(row.is_ready,false,title);
+    assert.equal(db.prepare('SELECT COUNT(*) n FROM human_decisions WHERE source_key=?').get('task-gate:'+row.id).n,1);
+  }
+  const local=await create(a,{title:'本地模拟退款与部署到生产流程测试',description:'local simulation only'});
+  assert.equal(local.decision_scope,'routine');
+  assert.equal(local.approval_state,'not_required');
+  assert.equal(local.is_ready,true);
+  const escalated=await create(a,{title:'开通生产权限',decisionScope:'permissions',description:'explicit action'});
+  assert.equal(escalated.decision_scope,'release');
+  assert.equal(escalated.approval_state,'pending');
 });
 
 test('the lean team only adds the requested specialist after approval, then reuses the workspace', async t=>{
