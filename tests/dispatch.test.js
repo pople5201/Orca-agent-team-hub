@@ -304,7 +304,7 @@ test('legacy progress is audited but not replayed, errors retry and uncertain re
 test('a native decision reference never duplicates approval, unrelated and waiting questions remain',async t=>{
   const f=await fixture(t);
   const {db,epicId,create,tick,sent}=f;
-  const gated=await create({decision_scope:'global_rules'});
+  const gated=await create({decision_scope:'release'});
   await tick();
   assert.equal(sent('DEV').length,0);
   const card=listHumanDecisionsFromDb(db)[0];
@@ -333,11 +333,18 @@ test('same result reuse is bounded and never absorbs a different assignment, sco
   assert.ok(retry.reused);
   const next=await f.create({file_scope:['different.txt']});
   assert.notEqual(next.id,first.id);
-  const protectedTask=await f.create({decision_scope:'permissions'});
+  // Non-panel scopes are reusable on identical retry but never absorb another scope.
+  const localScoped=await f.create({decision_scope:'permissions'});
+  assert.notEqual(localScoped.id,first.id);
+  assert.equal(localScoped.approval_state,'not_required');
+  const localRetry=await f.create({decision_scope:'permissions'});
+  assert.equal(localRetry.id,localScoped.id);
+  assert.ok(localRetry.reused);
+  const protectedTask=await f.create({decision_scope:'release'});
   assert.notEqual(protectedTask.id,first.id);
   assert.equal(protectedTask.approval_state,'pending');
   await assert.rejects(f.notify('请认领',{task_id:protectedTask.id,target_role:f.dev,purpose:'dispatch'}),{code:'APPROVAL_REQUIRED'});
-  assert.equal(f.db.prepare("SELECT COUNT(*) n FROM tasks").get().n,3);
+  assert.equal(f.db.prepare("SELECT COUNT(*) n FROM tasks").get().n,4);
 });
 
 test('a replay never dispatches unrelated pending work; a newly unblocked task is delivered', async t=>{
@@ -380,13 +387,40 @@ test('previous managed instructions upgrade and roll back without touching custo
   assert.equal(fs.readFileSync(pm,'utf8'),edited);
 });
 
+test('legacy EPIC-011 managed instructions migrate to the narrowed policy and roll back safely',async t=>{
+  const f=await fixture(t);
+  const {workspaceGuidance}=await import('../src/core/workspace-guidance.js');
+  const {governanceGuide,legacyGovernanceGuide}=await import('../src/core/playbooks.js');
+  const {readRegistry}=await import('../src/core/db.js');
+  const project=readRegistry().projects[f.projectId],backup=path.join(process.env.TEAM_HUB_HOME,'legacy-history');
+  const file=path.join(f.wt.lead,'AGENTS.md'),pm=path.join(f.wt.pm,'AGENTS.md');
+  const fresh=fs.readFileSync(file,'utf8');
+  const prior='custom\n'+fresh.replace(governanceGuide('lead'),legacyGovernanceGuide('lead'));
+  assert.notEqual(fresh,prior);
+  assert.match(prior,/资金、模型、权限、全局规则和发布等门禁照常/);
+  fs.writeFileSync(file,prior);
+  const pmFresh=fs.readFileSync(pm,'utf8');
+  const pmPrior=pmFresh.replace(governanceGuide('pm'),legacyGovernanceGuide('pm'));
+  assert.notEqual(pmFresh,pmPrior);
+  fs.writeFileSync(pm,pmPrior);
+  const run=action=>workspaceGuidance(f.db,project,{action,backup});
+  assert.equal(run('preview').filter(item=>item.status==='update').length,2);
+  assert.equal(run('apply').filter(item=>item.status==='updated').length,2);
+  assert.equal(fs.readFileSync(file,'utf8'),'custom\n'+fresh);
+  assert.equal(fs.readFileSync(pm,'utf8'),pmFresh);
+  assert.ok(run('apply').every(item=>item.status==='current'));
+  assert.equal(run('rollback').filter(item=>item.status==='restored').length,2);
+  assert.equal(fs.readFileSync(file,'utf8'),prior);
+  assert.equal(fs.readFileSync(pm,'utf8'),pmPrior);
+});
+
 test('one human alert for the original gate, not its restatement, while a new question remains actionable',async t=>{
   const f=await fixture(t);
   const {db,create,host,tick,live}=f;
   const alerts=[];
   host.host.has=k=>k==='notifications.show';
   host.host.call=async(k,data)=>{ if(k==='notifications.show') alerts.push(data); };
-  await create({decision_scope:'architecture'});
+  await create({decision_scope:'release'});
   await tick();
   const card=listHumanDecisionsFromDb(db)[0];
   assert.equal(alerts.filter(a=>a.title.includes('拍板')).length,1);
@@ -485,7 +519,7 @@ const reference = '**请在 Team‑Hub「等你拍板」中对 HDEC‑037 选择
 
 test('native card with nonbreaking hyphens and explanatory clauses does not create another decision',async t=>{
   const f=await fixture(t);
-  const task=await f.create({decision_scope:'global_rules'});
+  const task=await f.create({decision_scope:'release'});
   const vote=listHumanDecisionsFromDb(f.db)[0];
   const text=reference.replace('HDEC‑037',vote.id.replace('-','‑')).replace('TASK‑014',task.id.replace('-','‑'));
   const detect=(context,extra={})=>runImmediateTransaction(f.db,tx=>createHumanDecision(tx,{
@@ -568,7 +602,7 @@ test('pending human action is visible when automatic dispatch is disabled',async
   const alerts=[];
   f.host.host.has=k=>k==='notifications.show';
   f.host.host.call=async(k,data)=>{if(k==='notifications.show') alerts.push(data);};
-  await f.create({decision_scope:'permissions'});
+  await f.create({decision_scope:'release'});
   await worker.maybeAutoWakeOnNewEvents(f.host,{autoWakeOnHandoff:false});
   assert.equal(alerts.filter(a=>a.title.includes('拍板')).length,1);
   assert.equal(f.sent('DEV').length,0);
@@ -620,7 +654,7 @@ test('new acceptance round supersedes a busy old one and later new results still
 
 test('another active Epic cannot hide the referenced native card or an independent question',async t=>{
   const f=await fixture(t);
-  await f.create({decision_scope:'global_rules'});
+  await f.create({decision_scope:'release'});
   const card=listHumanDecisionsFromDb(f.db)[0];
   await f.rpc('lead','epic_manage',{action:'create',title:'Another item',goal:'Separate change',
     arch_spec:'Independent of original',source_session_id:'A'});
@@ -721,7 +755,7 @@ test('retrying a claimed task only returns the PM-visible view and preserves a n
 
 test('an approval before the first poll still yields one addressed dispatch row',async t=>{
   const f=await fixture(t);
-  await f.create({decision_scope:'global_rules'});
+  await f.create({decision_scope:'release'});
   const vote=listHumanDecisionsFromDb(f.db)[0];
   runImmediateTransaction(f.db,tx=>resolveHumanDecision(tx,{decisionId:vote.id,chosenOption:vote.options[0]}));
   await f.tick();
@@ -778,7 +812,7 @@ async function finishTask(f,id) {
 
 for (const explicit of [false,true]) test('recheck delivered task in a live Epic, explicit='+explicit,async t=>{
   const f=await fixture(t);
-  const {id:task_id}=await f.create({decision_scope:'global_rules'});
+  const {id:task_id}=await f.create({decision_scope:'release'});
   const other=await f.create({title:'unrelated'});
   const card=listHumanDecisionsFromDb(f.db)[0];
   runImmediateTransaction(f.db,tx=>resolveHumanDecision(tx,{decisionId:card.id,chosenOption:card.options[0]}));
@@ -912,7 +946,7 @@ for(const merged of [false,true]) test('recheck intentional panel recovery with 
     assert.ok(f.sent(addr).every(r=>r.receipt));
     assert.equal((await recover('进度：正在测试',{epicId:f.epicId})).via,'recorded');
     assert.equal((await recover('进度：已切换模型',{purpose:'progress'})).via,'recorded');
-    const gated=await f.create({decision_scope:'permissions'});
+    const gated=await f.create({decision_scope:'release'});
     await assert.rejects(recover('请认领',{role:f.dev,taskId:gated.id}));
     assert.equal(f.sent('DEV').length,0);
     f.live(addr,'waiting');
@@ -944,7 +978,7 @@ for(const mode of ['manual','automatic','reconcile']) test('final state changes 
   assert.equal(f.sent('A').length,0);
   assert.ok(f.queued('lead').every(row=>!row.attempts));
   const reads=await f.registeredOwner(async()=>{
-    reopened=await f.create({title:'next scope',decision_scope:'architecture'});
+    reopened=await f.create({title:'next scope',decision_scope:'release'});
   });
   if(mode==='reconcile') await worker.reconcilePendingBacklog(f.host,{projectId:f.projectId,force:true});
   else await f.tick();
@@ -960,7 +994,7 @@ for(const mode of ['manual','automatic','reconcile']) test('final state changes 
 
 test('a new request scoped to a delivered protected task during a later work round has its own receipt',async t=>{
   const f=await fixture(t);
-  const {id:task_id}=await f.create({decision_scope:'global_rules'});
+  const {id:task_id}=await f.create({decision_scope:'release'});
   const card=listHumanDecisionsFromDb(f.db)[0];
   runImmediateTransaction(f.db,tx=>resolveHumanDecision(tx,{decisionId:card.id,chosenOption:card.options[0]}));
   await finishTask(f,task_id);

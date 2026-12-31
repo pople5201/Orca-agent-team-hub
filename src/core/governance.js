@@ -1,24 +1,40 @@
 // The project ledger stores decisions. It never executes instructions from a report.
+// All 11 keys stay valid for older clients; only PANEL_GATED_SCOPES need a panel click.
 export const SCOPES = Object.freeze({
-  routine: '已授权、影响小、可撤回', product: '产品定位或业务模式', visual: '整体视觉方向',
-  pricing: '变更实际售价', funds: '资金、退款或付费投放', release: '正式发布或生产变更',
-  global_rules: '全局规则', permissions: '权限', model: '模型选择', architecture: '架构调整',
-  irreversible: '不可逆操作',
+  routine: '本地可撤回的开发、界面、模拟测试与调研（免面板）',
+  product: '产品定位或业务模式（对话对齐后直接推进，免面板）',
+  visual: '整体视觉方向（对话对齐后直接推进，免面板）',
+  pricing: '变更线上实际售价（需面板审批）',
+  funds: '真实资金、退款或付费投放（需面板审批）',
+  release: '正式发布、生产变更或生产权限（需面板审批）',
+  global_rules: '全局规则（对话对齐后直接推进，免面板）',
+  permissions: '团队权限（对话对齐后直接推进，免面板）',
+  model: '更改模型配置（需面板审批）',
+  architecture: '架构调整（对话对齐后直接推进，免面板）',
+  irreversible: '不可逆删除等操作（需面板审批）',
 });
 
-// Structured scope is authoritative. Catch a few unambiguous action titles in
-// legacy clients as well. A research or draft ticket is not an execution grant.
+// Only these five real external/production/irreversible/billing actions keep the
+// hard panel gate and SQLite trigger. The other six scopes advance directly,
+// while independent cross-review, PM verification and owner final review remain.
+export const PANEL_GATED_SCOPES = Object.freeze(['funds', 'release', 'pricing', 'irreversible', 'model']);
+const panelGatedSet = new Set(PANEL_GATED_SCOPES);
+export const requiresPanelApproval = (scope) => panelGatedSet.has(scope);
+
+// A non-gated structured scope is normally authoritative. Unambiguous red-line
+// action titles still escalate so a legacy client or mislabelled permissions
+// ticket cannot bypass production, payment, price, deletion or simulation limits.
+// Local development and research titles (e.g. 本地模拟支付测试) stay in their scope.
 const actions = [
-  ['release', /^(?:正式上线|发布到生产|部署到生产|生产部署|上线发布|deploy to prod\b|deploy to production\b)/i],
+  ['release', /^(?:正式上线|发布到生产|部署到生产|生产部署|上线发布|开通生产权限|授予管理员权限|deploy to prod\b|deploy to production\b)/i],
   ['pricing', /^(?:调整线上售价|线上调价|修改在售价格|修改线上价格|变更实际售价)/],
   ['funds', /^(?:执行退款|发起转账|执行打款|付费投放)/],
-  ['permissions', /^(?:开通生产权限|授予管理员权限)/],
   ['irreversible', /^(?:永久删除|清空生产)/],
 ];
 export function classifyScope(scope, title) {
   if (typeof scope !== 'string' || !Object.hasOwn(SCOPES, scope)) fail('INVALID_INPUT','未知决策范围。');
-  if (scope !== 'routine') return scope;
-  return actions.find(([, re]) => re.test(title.trim()))?.[0] || 'routine';
+  if (requiresPanelApproval(scope)) return scope;
+  return actions.find(([, re]) => re.test(title.trim()))?.[0] || scope;
 }
 
 export const APPROVE = '同意这项工作';
@@ -51,7 +67,7 @@ export function isGate(row) {
 export function requestGate(task, nowIso) {
   return {
     role:'pm', epicId:task.epic_id, source:'mcp_explicit', sourceKey:'task-gate:' + task.id,
-    question:'是否同意' + SCOPES[task.decision_scope] + '？' + task.id + ' · ' + task.title,
+    question:'是否同意' + String(SCOPES[task.decision_scope] || task.decision_scope).replace(/（需面板审批）$/,'') + '？' + task.id + ' · ' + task.title,
     options:[APPROVE, DECLINE], nowIso,
     context:['负责岗位 ' + task.assignee_role, '范围 ' + task.file_scope.slice(0,300),
       task.description.slice(0,700), task.acceptance_criteria.slice(0,350)].filter(Boolean).join('\n'),

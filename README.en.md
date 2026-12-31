@@ -147,7 +147,7 @@ flowchart LR
 2. Review the publisher `pople5201`, version and permissions. Enable Team-Hub and check for `v1.1.0` in the sidebar.
 3. Start a new project with the core team template or continue with your existing roles.
 
-Back up the ledger and disable duplicate copies before upgrading to schema 6. Reconnect older MCP clients if needed. Git installation works independently of the [Orca listing status](https://orca.dev/plugins/pople5201/orca-agent-team-hub).
+Back up the ledger and disable duplicate copies before upgrading to schema 7. Reconnect older MCP clients if needed. Git installation works independently of the [Orca listing status](https://orca.dev/plugins/pople5201/orca-agent-team-hub).
 
 ### Option B · Install from the tagged source
 
